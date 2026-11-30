@@ -53,6 +53,24 @@ fn views(ctx: &Ctx, kind: &str) -> Vec<serde_json::Value> {
     out
 }
 
+/// Changes whenever a channel file does, so the app knows to fetch the channel list again.
+pub fn channels_revision(ctx: &Ctx) -> String {
+    let mut files = Vec::new();
+    crate::walk_files(&ctx.mirror().join("channels"), &mut files);
+    if files.is_empty() {
+        return String::new();
+    }
+    files.sort();
+    let mut all = Vec::new();
+    for f in files {
+        all.extend_from_slice(f.as_bytes());
+        all.push(0);
+        all.extend(std::fs::read(ctx.mirror().join("channels").join(&f)).unwrap_or_default());
+        all.push(0);
+    }
+    crate::sha256hex(&all)[..16].to_string()
+}
+
 /// One minute of load per core, or 0 when it cannot be read.
 fn load_ratio() -> f64 {
     let load = std::fs::read_to_string("/proc/loadavg")
@@ -117,7 +135,7 @@ pub fn status(ctx: &Ctx, host: &str, busy: usize) -> serde_json::Value {
         "active": active,
         "recent": recent,
         "decisions": decisions,
-        "channels_revision": "",
+        "channels_revision": channels_revision(ctx),
         "hosts": [{
             "host": host,
             "online": true,
@@ -154,6 +172,22 @@ pub fn busy_count(ctx: &Ctx, host: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn channels_revision_follows_the_channel_files() {
+        let d = std::env::temp_dir().join(format!("noop-chanrev-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let c = Ctx::new("http://x", "k", &d);
+        assert_eq!(channels_revision(&c), "");
+        std::fs::create_dir_all(c.mirror().join("channels")).unwrap();
+        std::fs::write(c.mirror().join("channels/web.md"), "---\nname: Web\n---\n").unwrap();
+        let a = channels_revision(&c);
+        assert_eq!(a.len(), 16);
+        assert_eq!(channels_revision(&c), a, "stable while nothing changes");
+        std::fs::write(c.mirror().join("channels/web.md"), "---\nname: Website\n---\n").unwrap();
+        assert_ne!(channels_revision(&c), a);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn the_status_carries_the_host_and_the_counts() {

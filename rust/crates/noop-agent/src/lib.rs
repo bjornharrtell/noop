@@ -95,7 +95,7 @@ fn str_of(v: Option<&serde_json::Value>) -> &str {
     v.and_then(|v| v.as_str()).unwrap_or("")
 }
 
-fn sha256hex(b: &[u8]) -> String {
+pub(crate) fn sha256hex(b: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(b);
     format!("{:x}", h.finalize())

@@ -209,6 +209,68 @@ pub fn task_info(st: &dyn Store, id: &str) -> Option<Map<String, Value>> {
     None
 }
 
+/// Journal lines' leading marks → a step kind the app draws with its own icon (as the TypeScript `taskView`).
+const STEP_KINDS: [(&[&str], &str); 10] = [
+    (&["💬"], "chat"),
+    (&["▶"], "start"),
+    (&["✅", "✔"], "done"),
+    (&["❌", "💥"], "fail"),
+    (&["⏸", "📨"], "decision"),
+    (&["↻", "♻️", "🔁", "↩️"], "retry"),
+    (&["↳"], "followup"),
+    (&["🧩"], "delegated"),
+    (&["⚖️", "👤"], "judge"),
+    (&["✏️"], "edit"),
+];
+
+/// A task's timeline: the last 12 lines that name it in the journals of `days` (oldest first), each
+/// `{day, time, host, kind, text}`. One keyed read per day, never a listing.
+pub fn task_steps(st: &dyn Store, id: &str, days: &[String]) -> Vec<Value> {
+    if id.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    for day in days {
+        let Some(f) = st.read(&format!("journal/{day}.md")) else { continue };
+        for l in f.text.lines().filter_map(|l| l.strip_prefix("- ")) {
+            let named = l.split(|c: char| c.is_whitespace() || c == ':' || c == '：').any(|w| w == id);
+            if named {
+                lines.push((day.clone(), l.to_string()));
+            }
+        }
+    }
+    let skip = lines.len().saturating_sub(12);
+    lines
+        .into_iter()
+        .skip(skip)
+        .map(|(day, l)| {
+            // "HH:MM `host` text"
+            let parsed = l.split_once(' ').and_then(|(time, rest)| {
+                let rest = rest.strip_prefix('`')?;
+                let (host, text) = rest.split_once('`')?;
+                (time.len() == 5).then(|| (time.to_string(), host.to_string(), text.trim().to_string()))
+            });
+            let Some((time, host, raw)) = parsed else { return json!({ "text": l }) };
+            let lead_len = raw
+                .char_indices()
+                .find(|(_, c)| c.is_alphanumeric() || matches!(c, '[' | '(' | '`'))
+                .map(|(i, _)| i)
+                .unwrap_or(raw.len());
+            let lead = raw[..lead_len].trim();
+            let kind = STEP_KINDS
+                .iter()
+                .find(|(marks, _)| marks.iter().any(|m| !lead.is_empty() && lead.starts_with(m)))
+                .map(|(_, k)| *k)
+                .unwrap_or("note");
+            let mut text = raw[lead_len..].trim();
+            if let Some(rest) = text.strip_prefix(id) {
+                text = rest.trim_start_matches([':', '：']).trim();
+            }
+            json!({ "day": day, "time": time, "host": host, "kind": kind, "text": text })
+        })
+        .collect()
+}
+
 #[derive(Clone, Debug)]
 pub struct ChannelRow {
     pub slug: String,
@@ -394,6 +456,26 @@ mod tests {
         let (m, b) = parse_doc("---\nid: T-0001\ntitle: a: b\n---\nbody\n");
         assert_eq!((m["id"].as_str(), m["title"].as_str(), b.as_str()), ("T-0001", "a: b", "body\n"));
         assert_eq!(parse_doc("plain").1, "plain");
+    }
+
+    #[test]
+    fn steps_from_the_journal() {
+        let st = Mem(vec![
+            f("journal/2026-11-29.md", "# Journal\n\n- 23:50 `m1` task T-0007 from the owner: write notes\n- 23:55 `m1` done T-0008: other\n"),
+            f(
+                "journal/2026-11-30.md",
+                "- 08:00 `m2` 💬 T-0007 reopened by the owner: add the login\n- 08:05 `m2` 🛑 T-0007 stopped mid-run\n- 08:06 `m2` ✅ T-0070 done\n- not a step T-0007\n",
+            ),
+        ]);
+        let days = vec!["2026-11-29".to_string(), "2026-11-30".to_string()];
+        let steps = task_steps(&st, "T-0007", &days);
+        assert_eq!(steps.len(), 4, "{steps:?}");
+        assert_eq!(steps[0], json!({ "day": "2026-11-29", "time": "23:50", "host": "m1", "kind": "note", "text": "task T-0007 from the owner: write notes" }));
+        assert_eq!(steps[1]["kind"], "chat");
+        assert_eq!(steps[1]["text"], "reopened by the owner: add the login");
+        assert_eq!(steps[3], json!({ "text": "not a step T-0007" }));
+        assert!(task_steps(&st, "T-0070", &days)[0]["kind"] == "done");
+        assert!(task_steps(&st, "", &days).is_empty());
     }
 
     #[test]

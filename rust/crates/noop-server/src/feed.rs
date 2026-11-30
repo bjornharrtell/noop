@@ -312,6 +312,11 @@ pub fn routes(app: &Arc<App>, c: &Connection, req: &Req, w: &Who) -> rusqlite::R
         }
         (Method::GET, "/api/tasks/get") => {
             let Some(mut t) = tools::task_info(&DbStore(c), req.q("id").unwrap_or("")) else { return Ok(Some(err("not found", 404))) };
+            // its timeline from yesterday's and today's journal, as the TypeScript machine sent it
+            let now = app.now();
+            let days: Vec<String> = [now - 86_400_000, now].iter().map(|ms| crate::app::iso(*ms)[..10].to_string()).collect();
+            let id = t["id"].as_str().unwrap_or("").to_string();
+            t.insert("steps".into(), tools::task_steps(&DbStore(c), &id, &days).into());
             // its whole conversation, however far back: the app's feed only holds the newest events
             let mut refs: Vec<String> = vec![t["id"].as_str().unwrap_or("").to_string()];
             refs.extend(t["decisions"].as_array().into_iter().flatten().filter_map(|d| d.as_str().map(String::from)));
