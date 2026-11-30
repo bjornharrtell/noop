@@ -312,9 +312,15 @@ pub fn routes(app: &Arc<App>, c: &Connection, req: &Req, w: &Who) -> rusqlite::R
         }
         (Method::GET, "/api/tasks/get") => {
             let Some(mut t) = tools::task_info(&DbStore(c), req.q("id").unwrap_or("")) else { return Ok(Some(err("not found", 404))) };
-            // its timeline from yesterday's and today's journal, as the TypeScript machine sent it
-            let now = app.now();
-            let days: Vec<String> = [now - 86_400_000, now].iter().map(|ms| crate::app::iso(*ms)[..10].to_string()).collect();
+            // its timeline from the two newest journals, as the TypeScript machine sent it: a descending key walk, two rows
+            let mut days: Vec<String> = c
+                .prepare_cached("SELECT path FROM files WHERE path >= 'journal/' AND path < 'journal0' AND deleted = 0 ORDER BY path DESC LIMIT 2")?
+                .query_map([], |r| r.get::<_, String>(0))?
+                .filter_map(Result::ok)
+                .filter_map(|p| p.strip_prefix("journal/").and_then(|d| d.strip_suffix(".md")).map(String::from))
+                .filter(|d| d.len() == 10)
+                .collect();
+            days.reverse();
             let id = t["id"].as_str().unwrap_or("").to_string();
             t.insert("steps".into(), tools::task_steps(&DbStore(c), &id, &days).into());
             // its whole conversation, however far back: the app's feed only holds the newest events

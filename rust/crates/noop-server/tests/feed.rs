@@ -106,6 +106,9 @@ async fn tasks_and_channels() {
             file("tasks/done/T-0002.md", "---\nid: T-0002\ntitle: Old work\nfinished: 2026-11-20T00:00:00.000Z\n---\n"),
             file("decisions/open/D-0001.md", "---\nid: D-0001\nquestion: Which?\ntask: T-0001\n---\n"),
             file("channels/rel.md", "---\nname: Release\ngoal: Ship 1.0\n---\n"),
+            file("journal/2026-11-01.md", "- 09:00 `m1` too old T-0001\n"),
+            file("journal/2026-11-20.md", "- 10:00 `m1` task T-0001 from the owner: ship\n"),
+            file("journal/2026-11-21.md", "- 11:00 `m2` 💬 T-0001 owner added: and tag it\n- 11:05 `m2` done T-0002: x\n"),
         ] })))
         .await;
     assert_eq!(s, 200);
@@ -117,6 +120,9 @@ async fn tasks_and_channels() {
     assert_eq!((h["total"].as_i64(), h["tasks"][0]["id"].as_str()), (Some(1), Some("T-0001")));
     let (_, info) = t.call("GET", "/api/tasks/get?id=T-0001", Some(&session), None).await;
     assert_eq!(info["request"], "Ship the release");
+    // its timeline: lines naming it in the two newest journals, however old they are
+    let steps: Vec<(&str, &str)> = info["steps"].as_array().unwrap().iter().map(|x| (x["day"].as_str().unwrap_or(""), x["kind"].as_str().unwrap_or(""))).collect();
+    assert_eq!(steps, [("2026-11-20", "note"), ("2026-11-21", "chat")]);
     let texts: Vec<&str> = info["events"].as_array().unwrap().iter().filter_map(|e| e["text"].as_str()).collect();
     assert_eq!(texts, ["about T-0001", "card"]);
     let (s, _) = t.call("GET", "/api/tasks/get?id=T-9999", Some(&session), None).await;
