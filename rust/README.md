@@ -141,10 +141,29 @@ Behavior was ported from these commits, with a test each:
 | `7dcdcf3` | the app marks the primary machine wherever machines are listed | `primary` in the heartbeat's host entry |
 | `8595025` | channel-started results were routed back into the channel | nothing to do: this server never tagged them |
 
+A second review, at **`74a2b35`** (*core: Archive only remembered lessons, not hand-curated memory rules (#447)*), merged
+29 more commits; again only `app/App.tsx` overlapped, cleanly. Ported from it:
+
+| upstream | what it fixed | here |
+|---|---|---|
+| `31b9281`, `8c16e4d`, `2238fe7` | memory that outgrew the prompt lost its kept files or their opening without a trace | `context::read_all` (kept files last, cut start announced, logs and archives named only), `read_tail` |
+| `a81241d`, `74a2b35` | an agent's memory.md grew past its prompt tail; only tagged lessons may be archived | `context::archive_agent_memory`, run before each task |
+| `1cf5820` | dates and times were UTC slices | `work::today`/`hhmm` and clock schedules (`routines::due_at_offset`) use the machine's zone |
+| `df09fd5` | the login code was easy to miss in the email | `mail::login_code_mail`: code first in the subject, text and HTML alternatives |
+
+Found in this review, not in upstream: task prompts carried only the task. Upstream's runner puts the agent's profile
+and memory, the policies and the owner's memory into every prompt; `context::prompt_context` now does the same, read
+from the mirror so a task in its own worktree gets it too.
+
+Not applicable: `d12f5c6` (rules.md, which this agent does not write), `bef0992` (wait checks), `35228b4` (the idle
+menu), `73ded85` (git self-update that runs the test suite; this agent installs released binaries), `12ad44f`,
+`d938314`, `64493d6`, `0fb27b7` (Claude/Codex accounts), `5a2d435`, `2a0ffe8` (Windows).
+
 Not ported, deliberately: NsMetry analytics (`edf00e8`, `40ac254`, an external service), task grading (`95573f4`,
 `87d24be`, `46596d3`, `68bd950`, `06f0c44`, model-driven and not designed for Copilot), the Windows service and installer
 (`921b366`, `cf1a4c7`, `f0a3c93`, the agent is Linux systemd only), Claude and Codex login and quota handling
-(`fde5837`, `c7bda32`, `c4665ca`, `7200b9c`; the agent runs Copilot), and per-repo worktrees (`9145f41`).
+(`fde5837`, `c7bda32`, `c4665ca`, `7200b9c`; the agent runs Copilot). Per-repo worktrees (`9145f41`) were ported later,
+in 0.1.24.
 
 ### One Copilot session
 

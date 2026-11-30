@@ -254,12 +254,8 @@ pub async fn auth(app: &Arc<App>, req: &Req) -> rusqlite::Result<Response> {
                 }
             }
             let smtp = app.cfg.smtp.clone().expect("checked above");
-            let subject = app.l(&format!("Noop login code: {code}"), &format!("Noop 登录验证码：{code}"));
-            let text = app.l(
-                &format!("Your Noop login code is:\n\n    {code}\n\nValid for 10 minutes.\n\nIf this was not you, ignore this email.\n"),
-                &format!("你的 Noop 登录验证码是：\n\n    {code}\n\n10 分钟内有效。\n\n如果不是你本人操作，请忽略这封邮件。\n"),
-            );
-            if let Err(e) = crate::mail::send(&smtp, &email, &subject, &text).await {
+            let mail = crate::mail::login_code_mail(app, &code);
+            if let Err(e) = crate::mail::send_mail(&smtp, &email, &mail.subject, &mail.text, Some(&mail.html)).await {
                 tracing::error!("auth mail failed: {e}");
                 app.db().execute("DELETE FROM auth_codes WHERE email = ?", [&email])?;
                 return Ok(err(app.l("Sending the code email failed, try again later", "验证码邮件发送失败，请稍后再试"), 502));
