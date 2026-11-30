@@ -1443,7 +1443,7 @@ dependencies = [
 
 [[package]]
 name = "noop-agent"
-version = "0.1.25"
+version = "0.1.26"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1464,7 +1464,7 @@ dependencies = [
 
 [[package]]
 name = "noop-core"
-version = "0.1.25"
+version = "0.1.26"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -1477,7 +1477,7 @@ dependencies = [
 
 [[package]]
 name = "noop-server"
-version = "0.1.25"
+version = "0.1.26"
 dependencies = [
  "aes-gcm",
  "axum",
