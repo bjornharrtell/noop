@@ -62,7 +62,12 @@ decision card was answered is resumed, a task blocked on nothing is requeued onc
 stalls are grouped into one card per cause. The server keeps each machine's own report with the time it arrived, so
 every machine is listed and marked online independently.
 
-Still to port from the TypeScript client: per-task workspaces, torn-write protection, the richer chat actions (reopen,
+A task whose front matter names a `repo` runs in its own git worktree, `<workspace_dir>/<repo>-<id>`
+(`resources.workspace_dir`, default `~/.noop/work`), detached at the remote's default branch, so the owner's checkout
+keeps its branch and two tasks on one repo do not collide. A run that fails keeps its worktree for the next attempt; a
+finished task's worktree is removed unless it holds uncommitted changes or commits no remote has.
+
+Still to port from the TypeScript client: torn-write protection, the richer chat actions (reopen,
 follow-up, duplicates), disk and load control, and the model-driven learning and proposal routines, whose prompts have to
 be rewritten for Copilot first.
 

@@ -160,9 +160,25 @@ pub async fn work_once(ctx: &Ctx, host: &str, agent: &dyn Agent) -> Result<Optio
     let doc = read_doc(&active)?;
     let id = doc.meta.get("id").cloned().unwrap_or_else(|| "T-?".into());
     let title = doc.meta.get("title").cloned().unwrap_or_default();
-    let prompt = format!("{title}\n\n{}", doc.body.trim());
+    let mut prompt = format!("{title}\n\n{}", doc.body.trim());
+    // a repo task runs in its own worktree, never in the owner's checkout
+    let repo = doc.meta.get("repo").cloned();
+    let (c2, id2, repo2) = (ctx.clone(), id.clone(), repo.clone());
+    let (cwd, note) = tokio::task::spawn_blocking(move || crate::workspaces::task_workspace(&c2, &id2, repo2.as_deref()))
+        .await
+        .map_err(|e| format!("workspace: {e}"))?;
+    if let Some(n) = note {
+        journal(ctx, host, &format!("⚠️ {id} {n}"));
+    }
+    if let Some(r) = repo.filter(|_| cwd != ctx.mirror()) {
+        prompt.push_str(&format!(
+            "\n\nYou are in {}, this task's own git worktree of {r}, detached at its default branch: make your own branch, \
+             commit and push it. Never work in {r} itself.",
+            cwd.display()
+        ));
+    }
 
-    let result = match agent.run(&prompt, &ctx.mirror()).await {
+    let result = match agent.run(&prompt, &cwd).await {
         Ok(r) => r,
         Err(e) => {
             // the claim is released so the task runs again; the failure is in the feed, not lost
@@ -201,6 +217,15 @@ pub async fn work_once(ctx: &Ctx, host: &str, agent: &dyn Agent) -> Result<Optio
     meta.remove("claimed_by");
     write_doc(&done, &meta, &format!("{}\n\n---\n\n## Result\n\n{}\n", doc.body.trim(), result.trim()))?;
     std::fs::remove_file(&active).ok();
+    // the task is closed: its workspace goes unless it still holds unpushed work
+    let own = cwd.file_name().is_some_and(|n| n.to_string_lossy().ends_with(&format!("-{id}")));
+    if cwd != ctx.mirror() && own {
+        let c2 = ctx.clone();
+        let removed = tokio::task::spawn_blocking(move || crate::workspaces::release(&c2, &cwd)).await.unwrap_or(false);
+        if !removed {
+            journal(ctx, host, &format!("{id}: workspace kept, it holds unpushed work"));
+        }
+    }
     // the journal line goes into the same commit, so it reaches the other machines
     journal(ctx, host, &format!("done {id}: {}", first_line(&result)));
     crate::commit(ctx, &format!("[{host}] done {id}")).await?;

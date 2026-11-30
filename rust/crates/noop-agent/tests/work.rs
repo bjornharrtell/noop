@@ -93,3 +93,52 @@ async fn a_finished_task_is_recorded_and_announced() {
 
     for h in [ha, hb] { std::fs::remove_dir_all(h).ok(); }
 }
+
+/// Records where it ran, and whether that was a worktree at the time.
+struct Where(std::sync::Mutex<Option<(PathBuf, bool)>>);
+
+impl Agent for Where {
+    fn run<'a>(&'a self, _prompt: &'a str, cwd: &'a Path) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+        *self.0.lock().unwrap() = Some((cwd.to_path_buf(), cwd.join(".git").is_file()));
+        Box::pin(async { Ok("done".to_string()) })
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let o = std::process::Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
+    assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+    String::from_utf8_lossy(&o.stdout).to_string()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repo_task_runs_in_its_own_worktree() {
+    let base = server().await;
+    let h = home("e");
+    let a = Ctx::new(&base, "k", &h);
+    // the owner's checkout, cloned from a remote, on a branch of their own
+    let origin = h.join("origin");
+    std::fs::create_dir_all(&origin).unwrap();
+    git(&origin, &["init", "-q"]);
+    git(&origin, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init"]);
+    let src = h.join("src/app");
+    git(&h, &["clone", "-q", &origin.to_string_lossy(), &src.to_string_lossy()]);
+    git(&src, &["checkout", "-q", "-b", "owners-branch"]);
+
+    let mut meta = BTreeMap::new();
+    meta.insert("id".into(), "T-0003".into());
+    meta.insert("title".into(), "fix the app".into());
+    meta.insert("repo".into(), src.to_string_lossy().to_string());
+    work::write_doc(&a.mirror().join("tasks/inbox/T-0003.md"), &meta, "please").unwrap();
+    noop_agent::commit(&a, "plan").await.unwrap();
+
+    let agent = Where(std::sync::Mutex::new(None));
+    work::work_once(&a, "host-a", &agent).await.unwrap().expect("a task ran");
+    let (cwd, worktree) = agent.0.lock().unwrap().clone().unwrap();
+    assert_eq!(cwd, h.join("work/app-T-0003"));
+    assert!(worktree, "it ran in a linked worktree");
+    assert_eq!(git(&src, &["branch", "--show-current"]).trim(), "owners-branch", "the owner's checkout is untouched");
+    assert!(!cwd.exists(), "a clean workspace goes once the task is done");
+    assert_eq!(git(&src, &["worktree", "list"]).lines().count(), 1, "and is unregistered");
+
+    std::fs::remove_dir_all(h).ok();
+}
