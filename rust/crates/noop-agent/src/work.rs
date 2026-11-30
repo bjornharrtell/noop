@@ -211,6 +211,12 @@ pub async fn work_once(ctx: &Ctx, host: &str, agent: &dyn Agent) -> Result<Optio
     };
     // the owner may have added to the task while it ran (on any machine): take the newest body, so their words survive
     let _ = crate::pull(ctx).await;
+    if !active.is_file() {
+        // cancelled after the watch last looked: the owner's cancel stands, the result is not recorded as done
+        journal(ctx, host, &format!("🛑 {id} was cancelled while it finished; its result is dropped"));
+        crate::commit(ctx, &format!("[{host}] stopped {id}")).await?;
+        return Ok(Some(Done { id, result: "cancelled by the owner".into() }));
+    }
     let body = read_doc(&active).map(|d| d.body).unwrap_or_else(|_| doc.body.clone());
     let followed_up = body.trim() != doc.body.trim();
     let result = match ran {
@@ -245,6 +251,15 @@ pub async fn work_once(ctx: &Ctx, host: &str, agent: &dyn Agent) -> Result<Optio
         }
     };
 
+    // work the run found but was not asked for: proposed to the owner (or queued, by the autonomy level)
+    let followups = crate::proposals::parse_followups(&result);
+    let result = crate::proposals::strip_followups(&result);
+    if !followups.is_empty() {
+        let ids = crate::proposals::file_followups(ctx, &id, &followups)?;
+        let how = if crate::proposals::followups_need_approval(ctx) { "proposed" } else { "queued" };
+        journal(ctx, host, &format!("↳ {id} {how} follow-ups {}", ids.join(", ")));
+    }
+
     if followed_up {
         // not done yet: it runs again with the follow-up, this run's result as its context (the workspace stays)
         let mut meta = doc.meta.clone();
@@ -262,15 +277,6 @@ pub async fn work_once(ctx: &Ctx, host: &str, agent: &dyn Agent) -> Result<Optio
         journal(ctx, host, &format!("{id} runs again with the owner's follow-up"));
         crate::commit(ctx, &format!("[{host}] {id} again with follow-up")).await?;
         return Ok(Some(Done { id, result }));
-    }
-
-    // work the run found but was not asked for: proposed to the owner (or queued, by the autonomy level)
-    let followups = crate::proposals::parse_followups(&result);
-    let result = crate::proposals::strip_followups(&result);
-    if !followups.is_empty() {
-        let ids = crate::proposals::file_followups(ctx, &id, &followups)?;
-        let how = if crate::proposals::followups_need_approval(ctx) { "proposed" } else { "queued" };
-        journal(ctx, host, &format!("↳ {id} {how} follow-ups {}", ids.join(", ")));
     }
 
     let done = tasks_dir(ctx, "done").join(format!("{id}.md"));

@@ -236,3 +236,33 @@ async fn a_task_pinned_to_another_machine_is_left_for_it() {
     assert_eq!(done.id, "T-0006");
     std::fs::remove_dir_all(h).ok();
 }
+
+/// Another machine cancels the task, and the run returns before its watch looks again.
+struct CancelledAtTheEnd(Ctx);
+
+impl Agent for CancelledAtTheEnd {
+    fn run<'a>(&'a self, _prompt: &'a str, _cwd: &'a Path) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+        Box::pin(async move {
+            noop_agent::pull(&self.0).await.unwrap();
+            noop_agent::cancel::apply(&self.0, "host-b", "T-0008", false).unwrap();
+            noop_agent::commit(&self.0, "cancel").await.unwrap();
+            Ok("finished anyway".to_string())
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancel_at_the_end_of_a_run_still_stands() {
+    let base = server().await;
+    let (ha, hb) = (home("k"), home("l"));
+    let a = Ctx::new(&base, "k", &ha);
+    let b = Ctx::new(&base, "k", &hb);
+    task(&a, "T-0008", "a job", "normal");
+    noop_agent::commit(&a, "plan").await.unwrap();
+    let done = work::work_once(&a, "host-a", &CancelledAtTheEnd(b)).await.unwrap().expect("a task ran");
+    assert_eq!(done.result, "cancelled by the owner");
+    noop_agent::pull(&a).await.unwrap();
+    assert!(a.mirror().join("tasks/rejected/T-0008.md").is_file());
+    assert!(!a.mirror().join("tasks/done/T-0008.md").exists(), "not also recorded as done");
+    for h in [ha, hb] { std::fs::remove_dir_all(h).ok(); }
+}
