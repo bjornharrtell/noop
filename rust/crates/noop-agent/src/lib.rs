@@ -28,6 +28,7 @@ pub mod update;
 pub mod routines;
 pub mod supervisor;
 pub mod workspaces;
+pub mod integrity;
 pub mod decisions;
 pub mod heartbeat;
 
@@ -130,7 +131,8 @@ fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
     let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-    std::fs::write(&tmp, data).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    // flushed before the rename: otherwise a power loss can leave the new name on zero-filled data
+    crate::integrity::write_durable(&tmp, data).map_err(|e| format!("{}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
@@ -150,6 +152,11 @@ pub fn ignored(rel: &str) -> bool {
         || name.ends_with(".swo")
         || name == ".DS_Store"
         || (name.starts_with('#') && name.ends_with('#'))
+}
+
+/// Every mirrored file under `dir`, as paths relative to it.
+pub fn walk_files(dir: &Path, out: &mut Vec<String>) {
+    walk(dir, "", out)
 }
 
 fn walk(dir: &Path, rel: &str, out: &mut Vec<String>) {
@@ -192,6 +199,11 @@ pub fn scan(ctx: &Ctx, st: &State) -> Vec<Change> {
         let Ok(bytes) = std::fs::read(ctx.mirror().join(rel)) else { continue };
         if bytes.len() > MAX_FILE {
             eprintln!("sync: skipping {rel} ({} bytes > {MAX_FILE})", bytes.len());
+            continue;
+        }
+        if integrity::is_damaged(rel, &bytes) {
+            // zero-filled by a crash: not an edit; the good copy stays on the server
+            integrity::note_damaged(rel, &bytes, "local");
             continue;
         }
         let hash = sha256hex(&bytes);
@@ -274,6 +286,15 @@ pub async fn pull(ctx: &Ctx) -> Result<Pull, String> {
                 .map_err(|e| format!("pull {path}: {e}"))?;
             // x was a directory here and is a file now: drop the empty directory, or fail on a non-empty one
             let local = ctx.mirror().join(&path);
+            // a zero-filled version on the server (pushed by a machine without this guard) never replaces a good local
+            // file: the remote version is recorded, so the local bytes count as an edit and the next commit sends them
+            if integrity::is_damaged(&path, &bytes) {
+                integrity::note_damaged(&path, &bytes, "remote");
+                if std::fs::read(&local).is_ok_and(|l| !integrity::is_damaged(&path, &l)) {
+                    st.files.insert(path, FileState { version: num(f.get("version")), hash: str_of(f.get("hash")).to_string() });
+                    continue;
+                }
+            }
             if local.is_dir() {
                 std::fs::remove_dir(&local).map_err(|e| format!("pull {path}: a directory is in the way ({e})"))?;
             }

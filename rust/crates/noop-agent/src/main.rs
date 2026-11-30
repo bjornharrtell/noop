@@ -256,6 +256,9 @@ async fn work_forever(c: &noop_agent::Ctx, agent: &dyn noop_agent::work::Agent, 
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
+        // torn-write protection: restore zero-filled memory files, report other damaged ones once, snapshot daily.
+        // Local only, no request.
+        noop_agent::integrity::guard(c, host, &noop_agent::work::today());
         // the app lists a machine only while it keeps reporting; once a minute is enough (the server calls it offline
         // after three) and costs one request a minute
         if now - last_beat > 60_000 {

@@ -67,7 +67,13 @@ A task whose front matter names a `repo` runs in its own git worktree, `<workspa
 keeps its branch and two tasks on one repo do not collide. A run that fails keeps its worktree for the next attempt; a
 finished task's worktree is removed unless it holds uncommitted changes or commits no remote has.
 
-Still to port from the TypeScript client: torn-write protection, the richer chat actions (reopen,
+Sync guards against torn writes: files are flushed before they are renamed into place; a text file a crash left
+zero-filled is never pushed, and a zero-filled copy from the server never replaces a good local file. Memory files
+(`memory/**`, `agents/<id>/memory.md`) are restored from their last good copy (`<home>/memory-base`), then from the
+daily snapshots in `<home>/memory-snapshots` (14 kept); both live beside the mirror and are never synced. Each repair or
+unrecoverable file is journaled once.
+
+Still to port from the TypeScript client: the richer chat actions (reopen,
 follow-up, duplicates), disk and load control, and the model-driven learning and proposal routines, whose prompts have to
 be rewritten for Copilot first.
 
