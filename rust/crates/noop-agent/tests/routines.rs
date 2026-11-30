@@ -119,3 +119,29 @@ async fn an_unknown_schedule_is_reported_once() {
 
     std::fs::remove_dir_all(h).ok();
 }
+
+#[test]
+fn builtin_routines_are_present_unless_replaced_or_off() {
+    let d = std::env::temp_dir().join(format!("noop-builtin-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(d.join("data")).unwrap();
+    let ctx = noop_agent::Ctx::new("http://x", "k", &d);
+    let names = |ctx: &noop_agent::Ctx| {
+        noop_agent::routines::read_routines(ctx).into_iter().map(|r| (r.name, r.enabled, r.every)).collect::<Vec<_>>()
+    };
+    let all = names(&ctx);
+    assert!(all.iter().any(|(n, on, _)| n == "security-check" && *on), "{all:?}");
+    assert!(all.iter().any(|(n, on, _)| n == "usage-report" && *on), "{all:?}");
+
+    std::fs::write(
+        d.join("data/config.toml"),
+        "[[routine]]\nname = \"security-check\"\nevery = \"daily 06:00\"\n\n[routines.usage-report]\nenabled = false\n",
+    )
+    .unwrap();
+    let all = names(&ctx);
+    let sec: Vec<_> = all.iter().filter(|(n, _, _)| n == "security-check").collect();
+    assert_eq!(sec.len(), 1, "replaced, not doubled");
+    assert_eq!(sec[0].2, "daily 06:00");
+    assert!(all.iter().any(|(n, on, _)| n == "usage-report" && !*on), "turned off: {all:?}");
+    let _ = std::fs::remove_dir_all(&d);
+}

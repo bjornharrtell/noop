@@ -29,7 +29,7 @@ fn fail(msg: impl std::fmt::Display) -> ! {
     std::process::exit(1);
 }
 
-const USAGE: &str = "usage: noop <init <server url> --token <machine key> | pull | commit -m <message> | ask <prompt> | work [--once] | watch [--once] | serve | decide <D-0001> <answer> | install-service [--now] | uninstall-service | self-update [--force] | status | version>";
+const USAGE: &str = "usage: noop <init <server url> --token <machine key> | pull | commit -m <message> | ask <prompt> | work [--once] | watch [--once] | serve | decide <D-0001> <answer> | install-service [--now] | uninstall-service | self-update [--force] | status | security | version>";
 
 #[tokio::main]
 async fn main() {
@@ -183,6 +183,14 @@ async fn main() {
                     }
                 }
                 Err(e) => fail(e),
+            }
+        }
+        Some("security") => {
+            let ctx = ctx(&home);
+            let items = noop_agent::security::report(&ctx).await;
+            println!("{}", noop_agent::security::format(&hostname(), &items));
+            if items.iter().any(|i| i.level == noop_agent::security::Level::Bad) {
+                std::process::exit(1);
             }
         }
         Some("status") => {

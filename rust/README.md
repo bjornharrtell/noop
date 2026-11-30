@@ -90,6 +90,12 @@ Cancelling a task in the app (or marking it done) moves it to `tasks/rejected/` 
 and closes its open decision cards. A running task checks its claim every 30 seconds while it runs; once the claim is
 gone the session is dropped, which stops the Copilot process. Pulls and commits in one process are serialized.
 
+Two routines are built in and need no `config.toml` entry: `security-check` (weekly, Monday 09:00 UTC, on every
+machine: runs `noop security`, then a read-only look at the computer, and writes `reports/security/`) and
+`usage-report` (weekly, on the primary, no model request). A `[[routine]]` of the same name replaces one;
+`[routines.<name>] enabled = false` turns one off. `noop security` alone checks 2FA, the allow-list, sign-in sessions
+and failed sign-ins on the server, and this machine's key and file permissions; it exits 1 on a high-risk finding.
+
 Still to port from the TypeScript client: the model-driven learning and proposal routines, whose prompts have to
 be rewritten for Copilot first.
 

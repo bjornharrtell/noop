@@ -25,10 +25,52 @@ pub struct Routine {
     pub kind: String,
 }
 
-/// Parse `[[routine]]` entries out of `config.toml`.
+/// Routines every deployment has, defined with the code so fixes reach every fleet with the next update. A
+/// `[[routine]]` of the same name in `config.toml` replaces one; `[routines.<name>] enabled = false` turns one off.
+pub fn builtin_routines() -> Vec<Routine> {
+    vec![
+        Routine {
+            name: "security-check".into(),
+            every: "weekly MON 09:00".into(),
+            scheduler: "each".into(),
+            agent: "ops-watcher".into(),
+            priority: "normal".into(),
+            title: "Weekly security check".into(),
+            prompt: crate::security::ROUTINE_PROMPT.into(),
+            enabled: true,
+            kind: "task".into(),
+        },
+        Routine {
+            name: "usage-report".into(),
+            every: "weekly MON 09:00".into(),
+            scheduler: "primary".into(),
+            agent: String::new(),
+            priority: "normal".into(),
+            title: "Weekly usage report".into(),
+            prompt: String::new(),
+            enabled: true,
+            kind: "usage-report".into(),
+        },
+    ]
+}
+
+/// The routines of this fleet: `[[routine]]` entries of `config.toml`, then the built-ins it does not replace.
 pub fn read_routines(ctx: &Ctx) -> Vec<Routine> {
-    let Ok(text) = std::fs::read_to_string(ctx.mirror().join("config.toml")) else { return Vec::new() };
-    let Ok(doc) = text.parse::<toml::Value>() else { return Vec::new() };
+    let doc = std::fs::read_to_string(ctx.mirror().join("config.toml")).ok().and_then(|t| t.parse::<toml::Value>().ok());
+    let mut out = doc.as_ref().map(configured).unwrap_or_default();
+    for mut b in builtin_routines() {
+        if out.iter().any(|r| r.name == b.name) {
+            continue;
+        }
+        if let Some(on) = doc.as_ref().and_then(|d| d.get("routines")?.get(&b.name)?.get("enabled")?.as_bool()) {
+            b.enabled = on;
+        }
+        out.push(b);
+    }
+    out
+}
+
+fn configured(doc: &toml::Value) -> Vec<Routine> {
     let Some(list) = doc.get("routine").and_then(|r| r.as_array()) else { return Vec::new() };
     let s = |t: &toml::Value, k: &str| t.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
     list.iter()
