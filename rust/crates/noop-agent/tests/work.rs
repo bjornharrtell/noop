@@ -266,3 +266,55 @@ async fn a_cancel_at_the_end_of_a_run_still_stands() {
     assert!(!a.mirror().join("tasks/done/T-0008.md").exists(), "not also recorded as done");
     for h in [ha, hb] { std::fs::remove_dir_all(h).ok(); }
 }
+
+/// Keeps the prompt it was given.
+struct Prompted(std::sync::Mutex<String>);
+
+impl Agent for Prompted {
+    fn run<'a>(&'a self, prompt: &'a str, _cwd: &'a Path) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+        *self.0.lock().unwrap() = prompt.to_string();
+        Box::pin(async move { Ok("ok".to_string()) })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_prompt_carries_the_owners_memory_and_the_agents_own() {
+    let base = server().await;
+    let (ha, hb) = (home("mem-a"), home("mem-b"));
+    let a = Ctx::new(&base, "k", &ha);
+    let b = Ctx::new(&base, "k", &hb);
+    let m = a.mirror();
+    for (p, t) in [
+        ("memory/principles.md", "Prefer small pull requests."),
+        ("memory/taste.md", "No emojis in commit messages."),
+        ("memory/lessons.md", "a log line"),
+        ("agents/lead/profile.md", "You lead the fleet."),
+        ("agents/lead/memory.md", "# lead memory\n\n- CI runs on both architectures _(T-1, 2026-11-01)_\n"),
+        ("policies/safety.md", "Never force-push."),
+    ] {
+        std::fs::create_dir_all(m.join(p).parent().unwrap()).unwrap();
+        std::fs::write(m.join(p), t).unwrap();
+    }
+    task(&a, "T-0042", "tidy the docs", "normal");
+    noop_agent::commit(&a, "plan").await.unwrap();
+
+    let agent = Prompted(Default::default());
+    work::work_once(&b, "host-b", &agent).await.unwrap().expect("a task ran");
+    let p = agent.0.lock().unwrap().clone();
+    assert!(p.starts_with("tidy the docs\n\nplease do this"), "{p}");
+    for want in [
+        "Prefer small pull requests.",
+        "No emojis in commit messages.",
+        "You lead the fleet.",
+        "CI runs on both architectures",
+        "Never force-push.",
+        "[not inlined (logs and archives): lessons.md;",
+    ] {
+        assert!(p.contains(want), "missing {want:?} in:\n{p}");
+    }
+    assert!(!p.contains("a log line"), "logs are named, not inlined");
+    // taste.md comes before the kept principles.md, so a cut would take it first
+    assert!(p.find("### taste.md").unwrap() < p.find("### principles.md").unwrap());
+
+    for h in [ha, hb] { std::fs::remove_dir_all(h).ok(); }
+}

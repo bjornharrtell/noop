@@ -168,7 +168,17 @@ pub async fn work_once(ctx: &Ctx, host: &str, agent: &dyn Agent) -> Result<Optio
     let doc = read_doc(&active)?;
     let id = doc.meta.get("id").cloned().unwrap_or_else(|| "T-?".into());
     let title = doc.meta.get("title").cloned().unwrap_or_default();
-    let mut prompt = format!("{title}\n\n{}\n\n{}", doc.body.trim(), crate::proposals::PROMPT_NOTE);
+    let agent_id = doc.meta.get("agent").cloned().unwrap_or_default();
+    let mem = ctx.mirror().join("agents").join(if agent_id.is_empty() { "lead" } else { &agent_id }).join("memory.md");
+    for f in crate::context::archive_agent_memory(&mem, &id, &today()) {
+        journal(ctx, host, &format!("{id} archived old lessons to {}", f.strip_prefix(ctx.mirror()).unwrap_or(&f).display()));
+    }
+    let mut prompt = format!(
+        "{title}\n\n{}\n\n{}\n\n{}",
+        doc.body.trim(),
+        crate::context::prompt_context(ctx, &agent_id),
+        crate::proposals::PROMPT_NOTE
+    );
     // a repo task runs in its own worktree, never in the owner's checkout
     let repo = doc.meta.get("repo").cloned();
     let (c2, id2, repo2) = (ctx.clone(), id.clone(), repo.clone());
@@ -338,36 +348,23 @@ fn first_line(s: &str) -> String {
     }
 }
 
-// Dates in UTC, the format the fleet's files use.
+/// Now in this machine's time zone: journal files, `created`/`ran` dates and journal times are read by people in local
+/// time (upstream 1cf5820). Full time stamps (`chrono_like_now`) stay in UTC.
 fn stamp(fmt: &str) -> String {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let (mut days, secs) = (now / 86_400, now % 86_400);
-    let (mut y, mut m) = (1970i64, 1i64);
-    loop {
-        let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
-        let len = match m { 1 | 3 | 5 | 7 | 8 | 10 | 12 => 31, 4 | 6 | 9 | 11 => 30, _ => if leap { 29 } else { 28 } };
-        if days < len { break }
-        days -= len;
-        m += 1;
-        if m > 12 { m = 1; y += 1 }
-    }
-    let (h, mi) = (secs / 3600, (secs % 3600) / 60);
-    match fmt {
-        "date" => format!("{y:04}-{m:02}-{:02}", days + 1),
-        _ => format!("{h:02}:{mi:02}"),
-    }
+    chrono::Local::now().format(if fmt == "date" { "%Y-%m-%d" } else { "%H:%M" }).to_string()
 }
 
+/// Now in UTC, `YYYY-MM-DDTHH:MM:SSZ`.
 pub fn chrono_like_now() -> String {
-    format!("{}T{}:00Z", stamp("date"), stamp("time"))
+    chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
-/// Today in UTC, `YYYY-MM-DD`, as the journal files are named.
+/// Today in this machine's zone, `YYYY-MM-DD`, as the journal files are named.
 pub fn today() -> String {
     stamp("date")
 }
 
-/// Now in UTC, `HH:MM`, as journal lines are stamped.
+/// Now in this machine's zone, `HH:MM`, as journal lines are stamped.
 pub fn hhmm() -> String {
     stamp("time")
 }

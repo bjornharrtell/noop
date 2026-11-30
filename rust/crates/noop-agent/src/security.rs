@@ -110,7 +110,8 @@ pub async fn report(ctx: &Ctx) -> Vec<Finding> {
                     .and_then(|v| serde_json::from_str::<serde_json::Value>(v).ok());
                 if let Some(f) = parsed {
                     let n = f.get("n").and_then(|v| v.as_i64()).unwrap_or(0);
-                    if f.get("day").and_then(|v| v.as_str()) == Some(&crate::work::today()) && n > 0 {
+                    // the server counts failures per UTC day
+                    if f.get("day").and_then(|v| v.as_str()) == Some(&day(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0))) && n > 0 {
                         add(if n >= 10 { Level::Warn } else { Level::Ok }, S, format!("{n} failed verification(s) today (locks at 20)"));
                     }
                 }

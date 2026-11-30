@@ -37,8 +37,11 @@ title = "weekly report"
 prompt = "summarise the week for the owner"
 "#;
 
-/// 2026-11-26 09:30 UTC: half an hour after the slot.
-const NOW: i64 = 498_802 * 3_600_000 - 30 * 60_000;
+/// 2026-11-26 09:30 on this machine's clock: half an hour after the slot, which is read in local time.
+fn now() -> i64 {
+    use chrono::TimeZone;
+    chrono::Local.with_ymd_and_hms(2026, 11, 26, 9, 30, 0).unwrap().timestamp_millis()
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_due_routine_is_queued_once() {
@@ -46,7 +49,7 @@ async fn a_due_routine_is_queued_once() {
     let h = home("a", CONFIG);
     let ctx = Ctx::new(&base, "k", &h);
 
-    assert_eq!(routines::queue(&ctx, "host-a", NOW).await.unwrap(), 1, "the routine fires");
+    assert_eq!(routines::queue(&ctx, "host-a", now()).await.unwrap(), 1, "the routine fires");
     let doc = read_doc(&ctx.mirror().join("tasks/inbox/T-0001.md")).unwrap();
     assert_eq!(doc.meta.get("source").map(String::as_str), Some("routine:weekly-report"));
     assert_eq!(doc.meta.get("priority").map(String::as_str), Some("high"));
@@ -54,8 +57,8 @@ async fn a_due_routine_is_queued_once() {
     assert!(doc.meta.get("title").is_some_and(|t| t.contains("host-a")), "{:?}", doc.meta);
     assert_eq!(doc.body.trim(), "summarise the week for the owner");
 
-    assert_eq!(routines::queue(&ctx, "host-a", NOW + 60_000).await.unwrap(), 0, "not twice in one day");
-    assert_eq!(routines::queue(&ctx, "host-a", NOW + 3_600_000).await.unwrap(), 0, "still the same day");
+    assert_eq!(routines::queue(&ctx, "host-a", now() + 60_000).await.unwrap(), 0, "not twice in one day");
+    assert_eq!(routines::queue(&ctx, "host-a", now() + 3_600_000).await.unwrap(), 0, "still the same day");
 
     std::fs::remove_dir_all(h).ok();
 }
@@ -68,7 +71,7 @@ async fn two_machines_do_not_queue_it_twice() {
     let b = Ctx::new(&base, "k", &hb);
     noop_agent::pull(&b).await.unwrap();
 
-    let (ra, rb) = tokio::join!(routines::queue(&a, "host-a", NOW), routines::queue(&b, "host-b", NOW));
+    let (ra, rb) = tokio::join!(routines::queue(&a, "host-a", now()), routines::queue(&b, "host-b", now()));
     assert_eq!(ra.unwrap() + rb.unwrap(), 1, "exactly one machine queues it");
 
     // and the other machine sees the one task, not two
@@ -95,7 +98,7 @@ async fn a_disabled_routine_never_fires() {
     let base = server().await;
     let h = home("d", &format!("{CONFIG}enabled = false\n"));
     let ctx = Ctx::new(&base, "k", &h);
-    assert_eq!(routines::queue(&ctx, "host-a", NOW).await.unwrap(), 0);
+    assert_eq!(routines::queue(&ctx, "host-a", now()).await.unwrap(), 0);
     std::fs::remove_dir_all(h).ok();
 }
 
@@ -105,7 +108,7 @@ async fn an_unknown_schedule_is_reported_once() {
     let base = server().await;
     let h = home("e", &CONFIG.replace("daily 09:00", "1hr"));
     let ctx = Ctx::new(&base, "k", &h);
-    assert_eq!(routines::queue(&ctx, "host-a", NOW).await.unwrap(), 0, "it never runs");
+    assert_eq!(routines::queue(&ctx, "host-a", now()).await.unwrap(), 0, "it never runs");
 
     let day = noop_agent::work::today();
     let journal = std::fs::read_to_string(ctx.mirror().join(format!("journal/{day}.md"))).unwrap_or_default();
@@ -113,7 +116,7 @@ async fn an_unknown_schedule_is_reported_once() {
     assert!(journal.contains("1hr"), "{journal}");
 
     // a second tick does not repeat it
-    assert_eq!(routines::queue(&ctx, "host-a", NOW + 60_000).await.unwrap(), 0);
+    assert_eq!(routines::queue(&ctx, "host-a", now() + 60_000).await.unwrap(), 0);
     let again = std::fs::read_to_string(ctx.mirror().join(format!("journal/{day}.md"))).unwrap_or_default();
     assert_eq!(again.matches("unknown schedule").count(), 1, "reported once, not every tick");
 

@@ -1447,6 +1447,7 @@ version = "0.1.28"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
+ "chrono",
  "copilot-sdk",
  "flate2",
  "noop-core",

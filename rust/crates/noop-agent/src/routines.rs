@@ -159,6 +159,13 @@ pub fn valid_every(every: &str) -> bool {
 
 /// Whether a routine is due, given when it last ran. Ported from `due` in src/cli.ts.
 pub fn due(every: &str, last_ms: Option<i64>, now_ms: i64) -> bool {
+    let offset = chrono::Local::now().offset().local_minus_utc() as i64 * 1000;
+    due_at_offset(every, last_ms, now_ms, offset)
+}
+
+/// `due` with clock schedules read in a zone `offset_ms` ahead of UTC: `daily 09:00` is 09:00 on this machine's clock,
+/// as upstream's `setHours` reads it.
+pub fn due_at_offset(every: &str, last_ms: Option<i64>, now_ms: i64, offset_ms: i64) -> bool {
     let parts: Vec<&str> = every.split_whitespace().collect();
     if let Some(mins) = interval_minutes(every) {
         return last_ms.is_none_or(|l| now_ms - l >= mins * 60_000);
@@ -173,11 +180,14 @@ pub fn due(every: &str, last_ms: Option<i64>, now_ms: i64) -> bool {
     };
     const DAY: i64 = 24 * 60 * 60_000;
     // the most recent slot at or before now, stepping back over days the schedule excludes
-    let mut target = (now_ms / DAY) * DAY + (h * 60 + m) * 60_000;
+    // work on the local clock: shift now into it, and shift `last_ms` alike when comparing
+    let now_ms = now_ms + offset_ms;
+    let last_ms = last_ms.map(|l| l + offset_ms);
+    let mut target = now_ms.div_euclid(DAY) * DAY + (h * 60 + m) * 60_000;
     if now_ms < target {
         target -= DAY;
     }
-    let weekday = |ms: i64| ((ms / DAY) + 4) % 7; // 1970-01-01 was a Thursday
+    let weekday = |ms: i64| (ms.div_euclid(DAY) + 4).rem_euclid(7); // 1970-01-01 was a Thursday
     let on_schedule = |ms: i64| match parts[0] {
         "weekdays" => weekday(ms) != 0 && weekday(ms) != 6,
         "weekly" => {
@@ -409,6 +419,23 @@ fn write_usage_report(ctx: &Ctx) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    /// The schedule tests read clock times in UTC, whatever zone the test machine is in.
+    fn due_utc(every: &str, last: Option<i64>, now: i64) -> bool {
+        super::due_at_offset(every, last, now, 0)
+    }
+
+    #[test]
+    fn a_clock_schedule_is_read_on_the_local_clock() {
+        const H: i64 = 3_600_000;
+        // 2026-11-30T08:10Z is 09:10 in Copenhagen (UTC+1)
+        let now = 1_796_026_200_000;
+        assert!(super::due_at_offset("daily 09:00", None, now, H), "09:00 local has just passed");
+        assert!(!super::due_at_offset("daily 09:00", None, now, 0), "09:00 UTC is still ahead");
+        assert!(!super::due_at_offset("daily 09:00", Some(now - 5 * 60_000), now, H), "ran at 09:05 local");
+        // a zone behind UTC: 2026-11-30T08:10Z is 03:10 in New York (UTC-5)
+        assert!(super::due_at_offset("daily 03:00", None, now, -5 * H));
+    }
+
     use super::*;
 
     const DAY: i64 = 24 * 60 * 60_000;
@@ -419,22 +446,22 @@ mod tests {
 
     #[test]
     fn hourly_and_minutes() {
-        assert!(due("hourly", None, 0));
-        assert!(due("hourly", Some(now() - 61 * 60_000), now()));
-        assert!(!due("hourly", Some(now() - 10 * 60_000), now()));
-        assert!(due("15m", Some(now() - 16 * 60_000), now()));
-        assert!(!due("15m", Some(now() - 5 * 60_000), now()));
+        assert!(due_utc("hourly", None, 0));
+        assert!(due_utc("hourly", Some(now() - 61 * 60_000), now()));
+        assert!(!due_utc("hourly", Some(now() - 10 * 60_000), now()));
+        assert!(due_utc("15m", Some(now() - 16 * 60_000), now()));
+        assert!(!due_utc("15m", Some(now() - 5 * 60_000), now()));
     }
 
     #[test]
     fn hour_and_day_intervals_run() {
         // upstream: `1h` and `1d` were parsed as clock times, so three routines never ran again
-        assert!(due("1h", Some(now() - 61 * 60_000), now()));
-        assert!(!due("1h", Some(now() - 30 * 60_000), now()));
-        assert!(due("2h", Some(now() - 121 * 60_000), now()));
-        assert!(due("1d", Some(now() - DAY - 60_000), now()));
-        assert!(!due("1d", Some(now() - 60_000), now()));
-        assert!(due("1h", None, now()));
+        assert!(due_utc("1h", Some(now() - 61 * 60_000), now()));
+        assert!(!due_utc("1h", Some(now() - 30 * 60_000), now()));
+        assert!(due_utc("2h", Some(now() - 121 * 60_000), now()));
+        assert!(due_utc("1d", Some(now() - DAY - 60_000), now()));
+        assert!(!due_utc("1d", Some(now() - 60_000), now()));
+        assert!(due_utc("1h", None, now()));
     }
 
     #[test]
@@ -445,28 +472,28 @@ mod tests {
         for bad in ["", "1hr", "daily", "daily 9:0", "weekly 09:00", "weekly FUNDAY 09:00", "monthly 1 09:00", "24:00 daily"] {
             assert!(!valid_every(bad), "{bad} should be rejected");
         }
-        assert!(!due("1hr", None, now()), "an unknown schedule is never due");
+        assert!(!due_utc("1hr", None, now()), "an unknown schedule is never due");
     }
 
     #[test]
     fn daily_fires_once_a_day() {
-        assert!(due("daily 09:00", None, now()), "within an hour of the slot");
-        assert!(!due("daily 09:00", None, now() + 2 * 60 * 60_000), "not hours later");
-        assert!(!due("daily 09:00", Some(now() - 60_000), now()), "already ran today");
-        assert!(due("daily 09:00", Some(now() - DAY), now()), "yesterday's run does not hold today back");
+        assert!(due_utc("daily 09:00", None, now()), "within an hour of the slot");
+        assert!(!due_utc("daily 09:00", None, now() + 2 * 60 * 60_000), "not hours later");
+        assert!(!due_utc("daily 09:00", Some(now() - 60_000), now()), "already ran today");
+        assert!(due_utc("daily 09:00", Some(now() - DAY), now()), "yesterday's run does not hold today back");
     }
 
     #[test]
     fn a_machine_that_was_asleep_catches_up() {
         // last ran two days ago; the slot was passed while it slept
-        assert!(due("daily 03:00", Some(now() - 2 * DAY), now()));
+        assert!(due_utc("daily 03:00", Some(now() - 2 * DAY), now()));
     }
 
     #[test]
     fn weekly_and_weekdays() {
         // Thursday now; MON slot is the Monday before
-        assert!(!due("weekly MON 09:00", Some(now() - 1000), now()), "already ran after that Monday");
-        assert!(due("weekly MON 09:00", Some(now() - 7 * DAY), now()), "a week later");
-        assert!(due("weekdays 09:00", Some(now() - DAY), now()));
+        assert!(!due_utc("weekly MON 09:00", Some(now() - 1000), now()), "already ran after that Monday");
+        assert!(due_utc("weekly MON 09:00", Some(now() - 7 * DAY), now()), "a week later");
+        assert!(due_utc("weekdays 09:00", Some(now() - DAY), now()));
     }
 }
