@@ -219,3 +219,20 @@ async fn a_cancelled_task_stops_mid_run() {
     assert!(!a.mirror().join("tasks/done/T-0005.md").exists());
     for h in [ha, hb] { std::fs::remove_dir_all(h).ok(); }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_task_pinned_to_another_machine_is_left_for_it() {
+    let base = server().await;
+    let h = home("j");
+    let a = Ctx::new(&base, "k", &h);
+    let mut meta = BTreeMap::new();
+    for (k, v) in [("id", "T-0006"), ("title", "security check · laptop"), ("host", "laptop")] {
+        meta.insert(k.to_string(), v.to_string());
+    }
+    work::write_doc(&a.mirror().join("tasks/inbox/T-0006.md"), &meta, "check this computer").unwrap();
+    noop_agent::commit(&a, "plan").await.unwrap();
+    assert!(work::work_once(&a, "vps", &Fake).await.unwrap().is_none(), "the VPS leaves it");
+    let done = work::work_once(&a, "laptop", &Fake).await.unwrap().expect("the laptop runs it");
+    assert_eq!(done.id, "T-0006");
+    std::fs::remove_dir_all(h).ok();
+}

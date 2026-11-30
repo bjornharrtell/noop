@@ -158,7 +158,12 @@ pub struct Done {
 /// One round: claim the next task, run the agent on it, record the outcome. `Ok(None)` means nothing was waiting.
 pub async fn work_once(ctx: &Ctx, host: &str, agent: &dyn Agent) -> Result<Option<Done>, String> {
     crate::pull(ctx).await?;
-    let Some(path) = inbox(ctx).into_iter().next() else { return Ok(None) };
+    // a task pinned to another machine (a per-machine routine's copy) is that machine's to run
+    let mine = |p: &PathBuf| {
+        let pin = read_doc(p).ok().and_then(|d| d.meta.get("host").cloned()).unwrap_or_default();
+        pin.is_empty() || pin == "any" || pin == host
+    };
+    let Some(path) = inbox(ctx).into_iter().find(mine) else { return Ok(None) };
     let Some(active) = claim(ctx, &path, host).await? else { return Ok(None) };
     let doc = read_doc(&active)?;
     let id = doc.meta.get("id").cloned().unwrap_or_else(|| "T-?".into());

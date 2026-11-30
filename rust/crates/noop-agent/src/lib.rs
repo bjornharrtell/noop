@@ -34,6 +34,7 @@ pub mod followup;
 pub mod cancel;
 pub mod security;
 pub mod proposals;
+pub mod learn;
 pub mod decisions;
 pub mod heartbeat;
 

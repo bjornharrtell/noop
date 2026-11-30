@@ -103,8 +103,19 @@ numbered card (`P-0001`, after 15 minutes or five proposals). The owner answers 
 colon goes to the picked tasks); picked tasks are queued and the rest go to `tasks/rejected/`. `assisted` queues
 follow-ups directly unless `assisted_approve_followups = true`; `autonomous` always does.
 
-Still to port from the TypeScript client: the model-driven learning routine, whose prompts have to be rewritten for
-Copilot first.
+A task with `host: <machine>` runs only on that machine; routines with `scheduler = "each"` pin their copies this
+way, so the weekly security check examines the computer it was queued for.
+
+Learning: a `[[routine]]` with `kind = "learn"` (default `scheduler = "each"`), or `noop learn [--full]`, collects
+the owner's own messages to coding agents on this machine — Copilot CLI (`~/.copilot/session-state/*/events.jsonl`,
+skipping Noop's own `client_name: noop` sessions), Claude Code and Codex — plus how they answered the fleet's cards,
+redacts secrets and email addresses, and writes a digest to `<home>/learn/` (mode 600, never synced). A task pinned
+to this machine then distils it into `memory/taste.md`, `memory/principles.md` and related memory files.
+`[learn] copilot_dir`, `claude_dir` and `codex_dir` move the folders. The Copilot reader follows the SDK's event
+schema; it has not yet been checked against a long real transcript.
+
+Not ported, by choice: Slack/Discord notifications (web push covers them), Claude/Codex account rotation, the medic,
+headless GUI sessions, keeping a Mac awake, the guest-worker client, and the MCP connector server.
 
 ### Where this port came from
 

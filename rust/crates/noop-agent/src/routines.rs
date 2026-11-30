@@ -80,7 +80,8 @@ fn configured(doc: &toml::Value) -> Vec<Routine> {
             every: s(t, "every"),
             scheduler: {
                 let v = s(t, "scheduler");
-                if v.is_empty() { "primary".into() } else { v }
+                // learning reads this machine's own session history, so each machine learns from its own
+                if !v.is_empty() { v } else if s(t, "kind") == "learn" { "each".into() } else { "primary".into() }
             },
             agent: s(t, "agent"),
             priority: {
@@ -231,13 +232,15 @@ fn save_state(ctx: &Ctx, st: &BTreeMap<String, i64>) -> Result<(), String> {
 }
 
 /// A copy already queued or running for this routine holds the next run back, as in the TypeScript client.
-fn already_queued(ctx: &Ctx, name: &str) -> bool {
+/// A copy of routine `name` is queued or running. `pin`: a per-machine routine only counts its own machine's copies.
+fn already_queued(ctx: &Ctx, name: &str, pin: Option<&str>) -> bool {
     let source = format!("routine:{name}");
     for dir in ["inbox", "active"] {
         let Ok(rd) = std::fs::read_dir(ctx.mirror().join("tasks").join(dir)) else { continue };
         for e in rd.flatten() {
             if let Ok(doc) = read_doc(&e.path()) {
-                if doc.meta.get("source").map(String::as_str) == Some(source.as_str()) {
+                let other_machine = pin.is_some_and(|h| doc.meta.get("host").map(String::as_str) != Some(h));
+                if doc.meta.get("source").map(String::as_str) == Some(source.as_str()) && !other_machine {
                     return true;
                 }
             }
@@ -297,12 +300,17 @@ pub async fn queue(ctx: &Ctx, host: &str, now_ms: i64) -> Result<usize, String> 
         if !due(&r.every, st.get(&r.name).copied(), now_ms) {
             continue;
         }
-        if already_queued(ctx, &r.name) {
+        // a per-machine routine (`each`) runs here and is pinned here: its checks are about this computer
+        let pin = (r.scheduler == "each").then_some(host);
+        if already_queued(ctx, &r.name, pin) {
             st.insert(r.name.clone(), now_ms);
             continue;
         }
         // claim this run; a machine that loses the commit leaves the routine to the winner
-        let marker = ctx.mirror().join(format!("routines/{}.md", r.name));
+        let marker = match pin {
+            Some(h) => ctx.mirror().join(format!("routines/{}@{h}.md", r.name)),
+            None => ctx.mirror().join(format!("routines/{}.md", r.name)),
+        };
         let mut meta = BTreeMap::new();
         meta.insert("ran".to_string(), crate::work::today());
         meta.insert("by".to_string(), host.to_string());
@@ -327,6 +335,28 @@ pub async fn queue(ctx: &Ctx, host: &str, now_ms: i64) -> Result<usize, String> 
         tmeta.insert("priority".to_string(), r.priority.clone());
         tmeta.insert("source".to_string(), format!("routine:{}", r.name));
         tmeta.insert("created".to_string(), crate::work::today());
+        if let Some(h) = pin {
+            tmeta.insert("host".to_string(), h.to_string());
+        }
+        if r.kind == "learn" {
+            // the owner's local session history, distilled into a digest that never leaves this machine
+            match crate::learn::collect(ctx, false) {
+                Ok(d) if d.file.is_some() => {
+                    let file = d.file.unwrap_or_default();
+                    tmeta.insert("title".to_string(), format!("Learn the owner · {host} · {} sessions", d.sessions));
+                    tmeta.insert("host".to_string(), host.to_string());
+                    tmeta.insert("agent".to_string(), "apprentice".to_string());
+                    write_doc(&ctx.mirror().join(format!("tasks/inbox/{id}.md")), &tmeta, &crate::learn::prompt(&file.to_string_lossy()))?;
+                    journal(ctx, host, &format!("📚 learn: {} owner turns from {} sessions → {id}", d.turns, d.sessions));
+                    crate::commit(ctx, &format!("routine {}", r.name)).await?;
+                    queued += 1;
+                }
+                Ok(_) => journal(ctx, host, "📚 learn: no new sessions"),
+                Err(e) => journal(ctx, host, &format!("📚 learn failed: {e}")),
+            }
+            st.insert(r.name.clone(), now_ms);
+            continue;
+        }
         if !r.agent.is_empty() {
             tmeta.insert("agent".to_string(), r.agent.clone());
         }

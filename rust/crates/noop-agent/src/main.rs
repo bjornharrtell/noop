@@ -29,7 +29,7 @@ fn fail(msg: impl std::fmt::Display) -> ! {
     std::process::exit(1);
 }
 
-const USAGE: &str = "usage: noop <init <server url> --token <machine key> | pull | commit -m <message> | ask <prompt> | work [--once] | watch [--once] | serve | decide <D-0001> <answer> | install-service [--now] | uninstall-service | self-update [--force] | status | security | version>";
+const USAGE: &str = "usage: noop <init <server url> --token <machine key> | pull | commit -m <message> | ask <prompt> | work [--once] | watch [--once] | serve | decide <D-0001> <answer> | install-service [--now] | uninstall-service | self-update [--force] | status | security | learn [--full] | version>";
 
 #[tokio::main]
 async fn main() {
@@ -182,6 +182,43 @@ async fn main() {
                         println!("start it again to use the new binary");
                     }
                 }
+                Err(e) => fail(e),
+            }
+        }
+        Some("learn") => {
+            // owner-triggered: the digest and a task to distil it, pinned to this machine
+            let ctx = ctx(&home);
+            let host = hostname();
+            if let Err(e) = noop_agent::pull(&ctx).await {
+                fail(e)
+            }
+            match noop_agent::learn::collect(&ctx, args.iter().any(|a| a == "--full")) {
+                Ok(d) => match d.file {
+                    None => println!("no new sessions"),
+                    Some(file) => {
+                        let id = noop_agent::work::next_task_id(&ctx);
+                        let mut meta = std::collections::BTreeMap::new();
+                        for (k, v) in [
+                            ("id", id.clone()),
+                            ("title", format!("Learn the owner · {host} · {} sessions", d.sessions)),
+                            ("priority", "high".into()),
+                            ("agent", "apprentice".into()),
+                            ("source", format!("owner@{host}")),
+                            ("host", host.clone()),
+                            ("created", noop_agent::work::today()),
+                        ] {
+                            meta.insert(k.to_string(), v);
+                        }
+                        let path = ctx.mirror().join(format!("tasks/inbox/{id}.md"));
+                        if let Err(e) = noop_agent::work::write_doc(&path, &meta, &noop_agent::learn::prompt(&file.to_string_lossy())) {
+                            fail(e)
+                        }
+                        if let Err(e) = noop_agent::commit(&ctx, &format!("[{host}] learn {id}")).await {
+                            fail(e)
+                        }
+                        println!("{id}: {} owner turns from {} sessions; digest {}", d.turns, d.sessions, file.display());
+                    }
+                },
                 Err(e) => fail(e),
             }
         }
