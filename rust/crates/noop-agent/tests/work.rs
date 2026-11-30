@@ -173,3 +173,49 @@ async fn a_follow_up_during_a_run_makes_it_run_again() {
     assert!(!a.mirror().join("tasks/done/T-0004.md").exists());
     for h in [ha, hb] { std::fs::remove_dir_all(h).ok(); }
 }
+
+/// Takes far longer than the test; records whether it ever finished.
+struct Slow(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Agent for Slow {
+    fn run<'a>(&'a self, _prompt: &'a str, _cwd: &'a Path) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+        Box::pin(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok("finished".to_string())
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_task_stops_mid_run() {
+    work::CANCEL_POLL_MS.store(100, std::sync::atomic::Ordering::Relaxed);
+    let base = server().await;
+    let (ha, hb) = (home("h"), home("i"));
+    let a = Ctx::new(&base, "k", &ha);
+    let b = Ctx::new(&base, "k", &hb);
+    task(&a, "T-0005", "a long job", "normal");
+    noop_agent::commit(&a, "plan").await.unwrap();
+
+    // the other machine applies the owner's cancel once the run has started
+    let canceller = {
+        let b = b.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            noop_agent::pull(&b).await.unwrap();
+            assert_eq!(noop_agent::cancel::apply(&b, "host-b", "T-0005", false).unwrap(), "cancelled");
+            noop_agent::commit(&b, "cancel").await.unwrap();
+        })
+    };
+    let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let started = std::time::Instant::now();
+    let done = work::work_once(&a, "host-a", &Slow(finished.clone())).await.unwrap().expect("a task ran");
+    canceller.await.unwrap();
+    assert_eq!(done.result, "cancelled by the owner");
+    assert!(started.elapsed() < std::time::Duration::from_secs(10), "stopped, not waited out");
+    assert!(!finished.load(std::sync::atomic::Ordering::SeqCst), "the run was dropped");
+    noop_agent::pull(&a).await.unwrap();
+    assert!(a.mirror().join("tasks/rejected/T-0005.md").is_file());
+    assert!(!a.mirror().join("tasks/done/T-0005.md").exists());
+    for h in [ha, hb] { std::fs::remove_dir_all(h).ok(); }
+}

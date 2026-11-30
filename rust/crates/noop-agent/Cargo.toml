@@ -20,7 +20,7 @@ sha2 = "0.10"
 base64 = "0.22"
 toml = "0.8"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
 flate2 = "1.1.11"
 tar = "0.4.46"
 

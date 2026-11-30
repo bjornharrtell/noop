@@ -31,6 +31,7 @@ pub mod workspaces;
 pub mod integrity;
 pub mod resources;
 pub mod followup;
+pub mod cancel;
 pub mod decisions;
 pub mod heartbeat;
 
@@ -253,6 +254,15 @@ pub struct Pull {
 /// commit is based on it) but the local bytes stay, and the file counts as pending. Without that, a pull between an edit
 /// and its push would drop the edit silently — the case task claiming depends on noticing.
 pub async fn pull(ctx: &Ctx) -> Result<Pull, String> {
+    let _held = SYNC.lock().await;
+    pull_unlocked(ctx).await
+}
+
+/// One sync at a time in this process: `serve` pulls and commits from the chat loop, the work loop and a running task's
+/// cancel watch, and two of them saving `sync.json` over each other would lose versions.
+static SYNC: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn pull_unlocked(ctx: &Ctx) -> Result<Pull, String> {
     let mut st = load_state(ctx);
     let mut out = Pull::default();
     // the mirror exists even when the fleet has no files yet: agents run with it as their working directory
@@ -342,6 +352,7 @@ pub struct Commit {
 
 /// Send local changes. A rejection means another machine wrote first: pull, keep this machine's edit, and retry.
 pub async fn commit(ctx: &Ctx, msg: &str) -> Result<Commit, String> {
+    let _held = SYNC.lock().await;
     for attempt in 1..=3 {
         let mut st = load_state(ctx);
         let changes = scan(ctx, &st);
@@ -369,7 +380,7 @@ pub async fn commit(ctx: &Ctx, msg: &str) -> Result<Commit, String> {
                 if attempt == 3 {
                     break;
                 }
-                pull(ctx).await?;
+                pull_unlocked(ctx).await?;
             }
             _ => return Err(format!("commit: server answered {code} {}", str_of(body.get("error")))),
         }
@@ -382,6 +393,7 @@ pub async fn commit(ctx: &Ctx, msg: &str) -> Result<Commit, String> {
 /// Task claiming uses this. The retrying [`commit`] pulls and re-sends, which for a move would claim the same task twice;
 /// a claim must lose cleanly instead.
 pub async fn commit_once(ctx: &Ctx, msg: &str) -> Result<Option<Commit>, String> {
+    let _held = SYNC.lock().await;
     let mut st = load_state(ctx);
     let changes = scan(ctx, &st);
     if changes.is_empty() {

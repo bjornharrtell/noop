@@ -64,8 +64,19 @@ pub async fn step(ctx: &Ctx, host: &str, agent: &dyn Agent, wait_secs: u64) -> R
                         }
                     }
                 }
-                // a channel edit, a fleet update or a cancel is written to the shared files: pull them in
-                "channel" | "cancel" | "update" => out.files = true,
+                // the owner cancelled a task or marked it done: apply it to the shared files
+                "cancel" => {
+                    if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                        let done = item.get("done").and_then(|v| v.as_bool()).unwrap_or(false);
+                        crate::pull(ctx).await?;
+                        if crate::cancel::apply(ctx, host, id, done)? != "not found" {
+                            crate::commit(ctx, &format!("[{host}] {} {id}", if done { "finish" } else { "cancel" })).await?;
+                        }
+                        out.files = true;
+                    }
+                }
+                // a channel edit or a fleet update is written to the shared files: pull them in
+                "channel" | "update" => out.files = true,
                 _ => {}
             }
             continue;

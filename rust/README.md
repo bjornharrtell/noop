@@ -86,6 +86,10 @@ queued or running task (a running one runs again with it when the current run en
 task under the same id, or answers the decision card a blocked task waits on. A new task whose title shares most of its
 words with an open task is added to that task instead.
 
+Cancelling a task in the app (or marking it done) moves it to `tasks/rejected/` (or `tasks/done/`) with its sub-tasks
+and closes its open decision cards. A running task checks its claim every 30 seconds while it runs; once the claim is
+gone the session is dropped, which stops the Copilot process. Pulls and commits in one process are serialized.
+
 Still to port from the TypeScript client: the model-driven learning and proposal routines, whose prompts have to
 be rewritten for Copilot first.
 

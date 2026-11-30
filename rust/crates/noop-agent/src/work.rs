@@ -145,6 +145,9 @@ pub async fn claim(ctx: &Ctx, path: &Path, host: &str) -> Result<Option<PathBuf>
     }
 }
 
+/// How often a running task checks whether it was cancelled (one pull). Tests shorten it.
+pub static CANCEL_POLL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(30_000);
+
 /// A finished task.
 #[derive(Debug, Clone)]
 pub struct Done {
@@ -178,7 +181,29 @@ pub async fn work_once(ctx: &Ctx, host: &str, agent: &dyn Agent) -> Result<Optio
         ));
     }
 
-    let ran = agent.run(&prompt, &cwd).await;
+    // the run races a watch on its claim: when the owner cancels the task (on any machine) the claim file leaves
+    // `tasks/active/`, the run future is dropped, and with it the Copilot process (it is spawned kill-on-drop)
+    let watch = async {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(CANCEL_POLL_MS.load(std::sync::atomic::Ordering::Relaxed))).await;
+            if crate::pull(ctx).await.is_ok() && !active.is_file() {
+                return;
+            }
+        }
+    };
+    let ran = tokio::select! {
+        r = agent.run(&prompt, &cwd) => r,
+        () = watch => {
+            journal(ctx, host, &format!("🛑 {id} stopped mid-run: the owner cancelled it"));
+            let own = cwd.file_name().is_some_and(|n| n.to_string_lossy().ends_with(&format!("-{id}")));
+            if cwd != ctx.mirror() && own {
+                let c2 = ctx.clone();
+                let _ = tokio::task::spawn_blocking(move || crate::workspaces::release(&c2, &cwd)).await;
+            }
+            crate::commit(ctx, &format!("[{host}] stopped {id}")).await?;
+            return Ok(Some(Done { id, result: "cancelled by the owner".into() }));
+        }
+    };
     // the owner may have added to the task while it ran (on any machine): take the newest body, so their words survive
     let _ = crate::pull(ctx).await;
     let body = read_doc(&active).map(|d| d.body).unwrap_or_else(|_| doc.body.clone());
