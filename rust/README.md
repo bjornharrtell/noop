@@ -114,6 +114,10 @@ to this machine then distils it into `memory/taste.md`, `memory/principles.md` a
 `[learn] copilot_dir`, `claude_dir` and `codex_dir` move the folders. The Copilot reader follows the SDK's event
 schema; it has not yet been checked against a long real transcript.
 
+Starting files: `noop init` seeds a new fleet with member profiles (`lead`, `reporter`, `apprentice`,
+`ops-watcher`), the owner's memory files and the policies, from `crates/noop-agent/templates/` (upstream's templates
+rewritten for Copilot). `noop seed` does the same for an existing fleet. Only missing files are written.
+
 Not ported, by choice: Slack/Discord notifications (web push covers them), Claude/Codex account rotation, the medic,
 headless GUI sessions, keeping a Mac awake, the guest-worker client, and the MCP connector server.
 

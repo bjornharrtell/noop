@@ -29,7 +29,7 @@ fn fail(msg: impl std::fmt::Display) -> ! {
     std::process::exit(1);
 }
 
-const USAGE: &str = "usage: noop <init <server url> --token <machine key> | pull | commit -m <message> | ask <prompt> | work [--once] | watch [--once] | serve | decide <D-0001> <answer> | install-service [--now] | uninstall-service | self-update [--force] | status | security | learn [--full] | version>";
+const USAGE: &str = "usage: noop <init <server url> --token <machine key> | seed | pull | commit -m <message> | ask <prompt> | work [--once] | watch [--once] | serve | decide <D-0001> <answer> | install-service [--now] | uninstall-service | self-update [--force] | status | security | learn [--full] | version>";
 
 #[tokio::main]
 async fn main() {
@@ -60,6 +60,34 @@ async fn main() {
                         println!("  kept {} local edit(s); push them with: noop commit -m …", p.kept);
                     }
                 }
+                Err(e) => fail(e),
+            }
+            // a new fleet gets its members, memory and policies; a machine joining an existing one finds them there
+            match noop_agent::seed::seed(&ctx.mirror()) {
+                Ok(w) if !w.is_empty() => match noop_agent::commit(&ctx, "seed members, memory and policies").await {
+                    Ok(_) => println!("  seeded {} starting file(s): members, memory, policies", w.len()),
+                    Err(e) => fail(e),
+                },
+                Ok(_) => {}
+                Err(e) => fail(e),
+            }
+        }
+        Some("seed") => {
+            let ctx = ctx(&home);
+            if let Err(e) = noop_agent::pull(&ctx).await {
+                fail(e)
+            }
+            match noop_agent::seed::seed(&ctx.mirror()) {
+                Ok(w) if w.is_empty() => println!("nothing to seed: every starting file is already there"),
+                Ok(w) => match noop_agent::commit(&ctx, "seed members, memory and policies").await {
+                    Ok(_) => {
+                        for f in &w {
+                            println!("  + {f}");
+                        }
+                        println!("seeded {} file(s)", w.len());
+                    }
+                    Err(e) => fail(e),
+                },
                 Err(e) => fail(e),
             }
         }

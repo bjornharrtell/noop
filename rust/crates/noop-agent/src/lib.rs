@@ -30,6 +30,7 @@ pub mod supervisor;
 pub mod workspaces;
 pub mod integrity;
 pub mod context;
+pub mod seed;
 pub mod resources;
 pub mod followup;
 pub mod cancel;
