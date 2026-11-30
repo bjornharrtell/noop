@@ -13,7 +13,7 @@ import { updateChannel } from "./channels";
 import { writeHubToml } from "./sync";
 import { build as telemetryBuild, telemetryEnabled } from "./telemetry";
 import { ensureWebClient } from "./webclient";
-import { type Event, MEDIA, appendEvent, applyOp, handleOwnerMessage, saveSettings, setMirror, settingsView, status, cancelTask, updateFleet } from "./server";
+import { type Event, MEDIA, appendEvent, applyOp, handleOwnerMessage, saveSettings, setMirror, settingsView, status, cancelTask, setHostAuth, updateFleet } from "./server";
 
 const base = (cfg: Cfg) => String(cfg.cloud?.url ?? "").replace(/\/$/, "");
 const headers = (cfg: Cfg) => ({ Authorization: `Bearer ${cfg.server?.token}`, "Content-Type": "application/json" });
@@ -121,6 +121,8 @@ export function startCloudBridge(cfg: Cfg) {
     } else if (it.type === "allow_ips" && typeof it.value === "string") {
       const error = await applyAllowIps(cfg, it.value);
       if (error) await call(cfg, "/api/host/allow-ips", { method: "POST", body: JSON.stringify({ value: it.value, error }) });
+    } else if (it.type === "auth") {
+      await setHostAuth(it.host, it.cli, it.mode);
     } else if (it.type === "update") {
       await updateFleet();
     } else if (it.type === "settings") {

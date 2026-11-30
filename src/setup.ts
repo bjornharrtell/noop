@@ -2,7 +2,7 @@
 import { $ } from "bun";
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, win32 } from "node:path";
 import { CODE, DATA, HOME_DIR, P, isCloudDeployHost } from "./core";
 import { machineName } from "./machine";
 
@@ -131,9 +131,17 @@ const REJECTED = () => join(HOME_DIR, "update-rejected"); // machine-local: a re
 const BLOCKED = () => join(HOME_DIR, "update-blocked"); // machine-local: the last reason an update could not be applied
 
 /** A release whose tests failed here is not tried again until origin moves on — otherwise every check
- *  re-installs the same bad code and wakes the medic again. An explicit `hub update` still retries. */
-export function updateRejected(up: string, file = REJECTED()): boolean {
-  try { return readFileSync(file, "utf8").trim() === up; } catch { return false; }
+ *  re-installs the same bad code and wakes the medic again. An explicit `hub update` still retries.
+ *  Timeouts are the exception: they measure the host's load, not the code (2026-11-27: a release was refused
+ *  on two timeouts under load 176, and this host then sat 8 commits behind for 29 hours because nothing
+ *  retries while origin stands still). Those are retried after TIMEOUT_RETRY_MS. */
+export const TIMEOUT_RETRY_MS = 6 * 60 * 60_000;
+export function updateRejected(up: string, file = REJECTED(), now = Date.now()): boolean {
+  try {
+    const [sha, at, kind] = readFileSync(file, "utf8").trim().split(/\s+/);
+    if (sha !== up) return false;
+    return kind === "timeout" ? now - Number(at) < TIMEOUT_RETRY_MS : true;
+  } catch { return false; }
 }
 
 /** Report a blocked update once per distinct state: an uncommitted file (the medic is told to keep its fix applied
@@ -210,7 +218,12 @@ export async function selfUpdate(opts: { busy?: number; force?: boolean; deploy?
   if (deps.exitCode !== 0 || test.exitCode !== 0) {
     await g("reset", "--hard", "-q", head); // roll back a bad release
     await $`bun install --frozen-lockfile`.cwd(CODE).quiet().nothrow();
-    try { mkdirSync(HOME_DIR, { recursive: true }); writeFileSync(REJECTED(), up); } catch {}
+    // Record why it was refused: a timeout depends on the host's load, a failed assertion on the code.
+    const output = `${test.stdout.toString()}\n${test.stderr.toString()}`;
+    const failed = (output.match(/^\(fail\)/gm) ?? []).length;
+    const timedOut = (output.match(/timed out after \d+ms/g) ?? []).length;
+    const kind = failed > 0 && timedOut >= failed ? "timeout" : "failure";
+    try { mkdirSync(HOME_DIR, { recursive: true }); writeFileSync(REJECTED(), `${up} ${Date.now()} ${kind}`); } catch {}
     console.error(`self-update to ${up.slice(0, 7)} failed tests → rolled back to ${head.slice(0, 7)}`);
     const { medic } = await import("./medic");
     const { loadConfig } = await import("./core");
@@ -237,9 +250,59 @@ export async function selfUpdate(opts: { busy?: number; force?: boolean; deploy?
 /** Machines installed before the rename keep their service name. */
 export const SERVICE = existsSync(join(homedir(), ".config/systemd/user/agent-hub.service")) || existsSync(join(homedir(), "Library/LaunchAgents/com.agent-hub.daemon.plist")) ? "agent-hub" : "noop";
 const LABEL = SERVICE === "agent-hub" ? "com.agent-hub.daemon" : "dev.noop.daemon";
+const xml = (value: string) => value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;");
+
+/** The Windows Scheduled Task, as Task Scheduler XML.
+ *  - No window: bun is a console program, so a plain task opened a terminal window (titled "claude" by the agents
+ *    sharing it). Closing it ended the daemon and every running agent at once (exit 0xC000013A, 2026-11-27).
+ *    A headless conhost gives the same console without a window; the task stays in the logon session, so GUI work
+ *    still has a desktop. Output goes to logs/daemon.log, as on macOS.
+ *  - Kept alive: nothing restarted the daemon after `noop restart`, a self-update or a crash (launchd has KeepAlive,
+ *    systemd Restart=always). A time trigger from the install on repeats every minute and IgnoreNew drops the repeat
+ *    while it runs. A repeat on the logon trigger only begins at the next logon: installed in a running session, the
+ *    daemon exited by `noop restart` stayed down (2026-11-27). The logon trigger starts it at logon.
+ *    `noop stop` disables the task so the repeat does not bring it back.
+ *  - No battery or 72-hour limits (schtasks' defaults). */
+export function winTaskXml(user: string, bun: string, cli: string, log: string, windir = "C:\\Windows", now = new Date()): string {
+  const run = `--headless cmd.exe /d /c ""${bun}" "${cli}" start --foreground >> "${log}" 2>&1"`;
+  const p = (n: number) => String(n).padStart(2, "0");
+  const start = `${now.getFullYear()}-${p(now.getMonth() + 1)}-${p(now.getDate())}T${p(now.getHours())}:${p(now.getMinutes())}:00`; // local time
+  return `<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>Noop fleet daemon</Description></RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <UserId>${xml(user)}</UserId>
+    </LogonTrigger>
+    <TimeTrigger>
+      <Enabled>true</Enabled>
+      <StartBoundary>${start}</StartBoundary>
+      <Repetition><Interval>PT1M</Interval><StopAtDurationEnd>false</StopAtDurationEnd></Repetition>
+    </TimeTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author"><UserId>${xml(user)}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd><RestartOnIdle>false</RestartOnIdle></IdleSettings>
+    <Enabled>true</Enabled>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec><Command>${xml(win32.join(windir, "System32", "conhost.exe"))}</Command><Arguments>${xml(run)}</Arguments></Exec>
+  </Actions>
+</Task>
+`;
+}
+
 /** Write a launch agent without loading it; also supports fresh macOS accounts. */
 export function writeMacAgent(home: string, data: string, bun: string, cli: string, path: string, label: string): string {
-  const xml = (value: string) => value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;");
   const plist = join(home, `Library/LaunchAgents/${label}.plist`);
   mkdirSync(join(plist, ".."), { recursive: true });
   mkdirSync(join(data, "logs"), { recursive: true });
@@ -303,10 +366,16 @@ WantedBy=default.target
     await $`launchctl bootstrap gui/${process.getuid!()} ${plist}`;
     console.log(`✔ launchd agent installed: ${plist} (starts at login; the daemon blocks idle and system sleep while it runs). Keep a primary Mac logged in and awake: sleep, logout or closing the lid pauses coordination until it returns.`);
   } else if (process.platform === "win32") {
-    const cmd = `"${bun}" "${cli}" start --foreground`;
-    await $`schtasks /Create /F /SC ONLOGON /RL LIMITED /TN ${SERVICE} /TR ${cmd}`.nothrow();
+    const log = join(DATA, "logs", "daemon.log");
+    mkdirSync(join(DATA, "logs"), { recursive: true });
+    const user = process.env.USERDOMAIN ? `${process.env.USERDOMAIN}\\${process.env.USERNAME}` : process.env.USERNAME ?? "";
+    const file = join(HOME_DIR, "noop-task.xml");
+    mkdirSync(HOME_DIR, { recursive: true });
+    writeFileSync(file, Buffer.from(`﻿${winTaskXml(user, bun, cli, log, process.env.SystemRoot ?? process.env.windir)}`, "utf16le")); // schtasks reads UTF-16
+    const r = await $`schtasks /Create /F /TN ${SERVICE} /XML ${file}`.nothrow();
+    if (r.exitCode !== 0) return void console.log(`✗ schtasks could not create the task: ${r.stderr.toString().trim()}`);
     await $`schtasks /Run /TN ${SERVICE}`.nothrow();
-    console.log(`✔ Scheduled Task '${SERVICE}' installed (runs at logon, restarts with the daemon's own loop). Disable sleep: powercfg /change standby-timeout-ac 0`);
+    console.log(`✔ Scheduled Task '${SERVICE}' installed (runs at logon without a window, restarted within a minute when it exits). Logs: ${log}. Disable sleep: powercfg /change standby-timeout-ac 0`);
   }
 }
 
@@ -370,6 +439,7 @@ export async function startService(): Promise<boolean> {
     const r = await $`systemctl --user start ${SERVICE}.service`.quiet().nothrow();
     if (r.exitCode !== 0) { console.log(`✗ systemctl failed: ${r.stderr.toString().trim()}`); return false; }
   } else {
+    await $`schtasks /Change /TN ${SERVICE} /ENABLE`.quiet().nothrow(); // `noop stop` disabled it
     const r = await $`schtasks /Run /TN ${SERVICE}`.quiet().nothrow();
     if (r.exitCode !== 0) { console.log(`✗ schtasks failed: ${r.stderr.toString().trim()}`); return false; }
   }
@@ -382,6 +452,8 @@ export async function startService(): Promise<boolean> {
 export async function stopService(): Promise<boolean> {
   const st = await serviceState();
   if (!st.installed) { console.log("noop is not installed as a service; nothing to stop"); return true; }
+  // the task's one-minute repeat would start the daemon again; disabled, it stays stopped until `noop start` or `noop install`
+  if (st.manager === "schtasks") await $`schtasks /Change /TN ${SERVICE} /DISABLE`.quiet().nothrow();
   if (!st.running) { console.log("✓ noop is not running"); return true; }
   console.log("stopping noop: running tasks finish first, this can take a while…");
   // launchd and systemd send SIGTERM, which the daemon answers by draining (ExitTimeOut / TimeoutStopSec allow 90 min)

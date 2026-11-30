@@ -78,6 +78,10 @@ export const hostName = (cfg: Cfg): string =>
 export const now = () => new Date().toISOString().replace(/\.\d+Z$/, "Z");
 export const today = () => new Date().toLocaleDateString("sv-SE"); // YYYY-MM-DD local
 export const hhmm = () => new Date().toLocaleTimeString("sv-SE").slice(0, 5);
+/** "11:08" for any UTC timestamp, in this machine's time zone: stored in UTC, read by people in local time. */
+export const hm = (at: string | number | Date = new Date()) => new Date(at).toLocaleTimeString("sv-SE", { hour12: false }).slice(0, 5);
+/** This machine's zone name, for prompts and labels ("Asia/Shanghai"). */
+export const localTimeZone = () => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"; } catch { return "UTC"; } };
 
 // ------------------------------------------------------------------ data sync (src/sync.ts)
 // All data mutations are serialized so parallel workers in one daemon never race on the mirror.
@@ -273,6 +277,14 @@ export function fleetClis(caps: string[][]): string[] {
   return ["claude", "codex"].filter((c) => caps.some((cs) => cs.includes(`cli:${c}`)));
 }
 
+/** May quota/login failover switch this task to `cli`? Not when the owner's per-member config (`clis.agents`) leaves
+ *  that CLI out: a member set to ["claude"] waits for Claude instead of silently running on Codex. Without a member
+ *  config any CLI may take over, as before. */
+export function failoverAllowed(meta: Record<string, string>, cfg: Cfg): (cli: string) => boolean {
+  const per = cfg.clis?.agents?.[meta.agent || "lead"];
+  return (cli) => !Array.isArray(per) || !per.length || per.includes(cli);
+}
+
 export function chooseCli(meta: Record<string, string>, cfg: Cfg): string | null {
   return allowedClis(meta, cfg).find(which) ?? null;
 }
@@ -282,7 +294,8 @@ export type HostBeat = { host: string; caps: string[]; seen: string; busy: numbe
   /** The noop code this host runs: its commit and that commit's page. */ rev?: string; rev_url?: string;
   /** Its private IPv4 address on the local network; absent when none can be found. */ lan?: string;
   /** How this host is doing with the owner's latest "update every machine". */ update?: UpdateState;
-  /** Per running task: when its agent last showed a sign of life and what it was doing. */ activity?: Record<string, Activity> };
+  /** Per running task: when its agent last showed a sign of life and what it was doing. */ activity?: Record<string, Activity>;
+  /** Its AI accounts: how each signs in, as whom, its state, and which one runs next (src/accounts.ts accountsInfo). */ accounts?: unknown[] };
 
 /** A running agent's latest sign of life: any output; for Claude also the step it took ("Bash · gh pr checks 814"). */
 export type Activity = { at: string; step?: string; steps: number;
@@ -344,11 +357,17 @@ export function lanAddress(ifaces: Record<string, Iface[] | undefined> = network
   return found.sort((a, b) => physical(a.name) - physical(b.name) || a.name.localeCompare(b.name, "en", { numeric: true }))[0]?.address;
 }
 
+let beatAccounts: ((cfg: Cfg) => unknown[]) | null = null;
+/** accounts.ts imports core, so it hands its reporter in instead of being imported here. */
+export const setBeatAccounts = (fn: (cfg: Cfg) => unknown[]) => { beatAccounts = fn; };
+
 export function heartbeat(cfg: Cfg, busy: number, stats?: unknown) {
+  let accounts: unknown[] | undefined;
+  try { accounts = beatAccounts?.(cfg); } catch {}
   const host = hostName(cfg);
   const f = P("fleet", "hosts", `${host}.json`);
   mkdirSync(dirname(f), { recursive: true });
-  writeFileSync(f, JSON.stringify({ host, caps: hostCaps(cfg), seen: now(), busy, version: "1", stats, ...runningRev(), lan: lanAddress(), update: updateState(), activity: agentActivity.size ? Object.fromEntries(agentActivity) : undefined } satisfies HostBeat, null, 2));
+  writeFileSync(f, JSON.stringify({ host, caps: hostCaps(cfg), seen: now(), busy, version: "1", stats, ...runningRev(), lan: lanAddress(), update: updateState(), activity: agentActivity.size ? Object.fromEntries(agentActivity) : undefined, accounts } satisfies HostBeat, null, 2));
 }
 
 /** Caps of every machine that has ever written a heartbeat. Offline hosts stay listed, so a routine pinned to a
@@ -492,6 +511,49 @@ export function remember(agent: string, lessons: string[] | undefined, source: s
   const f = P("agents", agent, "memory.md");
   if (!existsSync(f)) { mkdirSync(dirname(f), { recursive: true }); writeFileSync(f, `# ${agent} memory\n\n`); }
   appendFileSync(f, list.map((l) => `- ${l} _(${source}, ${today()})_\n`).join(""));
+  archiveAgentMemory(f, source);
+}
+
+/** An agent's memory.md reaches its prompt through readTail(…, 8000) in runner.ts, so a longer file loses its oldest
+ *  lessons without a trace. It used to be trimmed by hand on every evolve run: lead and rust-maintainer grew by 30–70 KB
+ *  a day (T-10957, T-11568, T-11791). Over AGENT_MEMORY_BUDGET bytes (bytes, not characters: CJK lessons are 3 bytes
+ *  each) the oldest lessons move verbatim to memory-archive-<date>[-n].md next to it until the file is back under
+ *  AGENT_MEMORY_KEEP; headings and any other lines stay. A lesson is a "- " line ending in the " _(source, date)_" tag
+ *  remember() adds: a hand-curated "- " rule (an architect's consolidated standing rules, usually at the top and so the
+ *  oldest) is not one, so it is not the first thing to go. Archive files hold < 150 lines each, like the hand-made ones. */
+export const AGENT_MEMORY_BUDGET = 7500;
+export const AGENT_MEMORY_KEEP = 6000;
+const ARCHIVE_LINES = 140;
+const isLesson = (line: string) => line.startsWith("- ") && /_\([^()]*\)_\s*$/.test(line);
+
+export function archiveAgentMemory(f: string, source: string): string[] {
+  const bytes = (s: string) => Buffer.byteLength(s);
+  const text = readFileSync(f, "utf8");
+  if (bytes(text) <= AGENT_MEMORY_BUDGET) return [];
+  const lines = text.split("\n");
+  const moved = new Set<number>();
+  let size = bytes(text);
+  for (let i = 0; i < lines.length && size > AGENT_MEMORY_KEEP; i++) {
+    if (!isLesson(lines[i])) continue;
+    moved.add(i);
+    size -= bytes(lines[i]) + 1;
+  }
+  if (!moved.size) return [];
+  const old = lines.filter((_, i) => moved.has(i));
+  const written: string[] = [];
+  const day = today();
+  let n = 0;
+  for (let k = 0; k < old.length; k += ARCHIVE_LINES) {
+    let out: string;
+    do out = join(dirname(f), `memory-archive-${day}${n++ ? `-${n}` : ""}.md`);
+    while (existsSync(out) && readFileSync(out, "utf8").split("\n").length + Math.min(ARCHIVE_LINES, old.length - k) > ARCHIVE_LINES + 10);
+    const chunk = old.slice(k, k + ARCHIVE_LINES).join("\n") + "\n";
+    if (existsSync(out)) appendFileSync(out, chunk);
+    else writeFileSync(out, `# archived memory (oldest entries, moved verbatim; ${source}, ${day})\n\n${chunk}`);
+    written.push(out);
+  }
+  writeFileSync(f, lines.filter((_, i) => !moved.has(i)).join("\n"));
+  return written;
 }
 
 export const readIf = (p: string, tail = 12000) => (existsSync(p) ? readFileSync(p, "utf8").slice(-tail) : "");
@@ -505,24 +567,56 @@ export function readTail(p: string, tail = 12000): string {
   return `[… the first ${s.length - tail} of ${s.length} characters are cut; read ${p} for them]\n${s.slice(-tail)}`;
 }
 
+/** The memory files every prompt is built around: the owner's profile, current focus and the principles the judge decides
+ *  by (sessions.ts tells the learner to record per-category rules there "so the judge can decide them next time"). */
+export const MEMORY_KEEP = ["principles.md", "owner.md", "focus.md"];
+
+/** Append-only logs (merged by line union across hosts) and archives of superseded entries: never inlined into a prompt
+ *  or rules.md, only named, so they do not crowd out the files in force. */
+export const MEMORY_LOGS = new Set(["lessons.md", "judge-feedback.md"]);
+export const isMemoryArchive = (name: string) => /archive/i.test(name);
+
 /** Every .md of a folder, joined, last `tail` characters. The files that fall into the cut part are named, so a folder
- *  that outgrows its budget does not lose whole files (the alphabetically first ones) without a trace. */
-export function readAll(dir: string, tail = 12000): string {
-  const parts = list(dir).map((p) => ({ name: basename(p), text: `### ${p.split("/").pop()}\n${readFileSync(p, "utf8").trim()}` }));
+ *  that outgrows its budget does not lose whole files (the alphabetically first ones) without a trace. Files named in
+ *  `keep` go last, in that order, so the cut takes the other files first instead of whichever sort first by name.
+ *  Logs and archives are skipped (named only). A kept file that is cut loses its end, not its start: principles.md opens
+ *  with its standing rules, and a tail cut had left every prompt with only its closing statistics (T-12079). */
+export function readAll(dir: string, tail = 12000, keep: string[] = []): string {
+  const rank = (name: string) => keep.indexOf(name); // -1 for the rest: they stay first, in name order
+  const skipped: string[] = [];
+  const files = list(dir).filter((p) => {
+    const name = basename(p);
+    if (!keep.includes(name) && (MEMORY_LOGS.has(name) || isMemoryArchive(name))) { skipped.push(name); return false; }
+    return true;
+  });
+  const parts = files.map((p) => ({ name: basename(p), text: `### ${basename(p)}\n${readFileSync(p, "utf8").trim()}` }))
+    .sort((a, b) => rank(a.name) - rank(b.name));
+  const skipNote = skipped.length ? `[not inlined (logs and archives): ${skipped.join(", ")}; read them in ${dir}]\n` : "";
   const joined = parts.map((x) => x.text).join("\n\n");
-  if (joined.length <= tail) return joined;
+  if (joined.length <= tail) return skipNote + joined;
   const cut = joined.length - tail;
   const gone: string[] = [];
   let partly = "";
+  let shown = "";
   let at = 0;
   for (const x of parts) {
     const end = at + x.text.length;
     if (end <= cut) gone.push(x.name);
-    else if (at < cut) partly = x.name;
+    else if (at < cut) {
+      partly = x.name;
+      const room = end - cut;
+      if (keep.includes(x.name)) {
+        const more = `\n[… the rest of ${x.name} is cut; read ${join(dir, x.name)}]`;
+        const head = x.text.slice(0, Math.max(0, room - more.length));
+        shown = head.slice(0, Math.max(head.lastIndexOf("\n"), 0)) + more; // end on a whole line
+      } else shown = x.text.slice(-room);
+      shown += joined.slice(end, end + 2) + joined.slice(end + 2);
+    }
     at = end + 2; // the blank line between two files
   }
+  if (!partly) shown = joined.slice(-tail);
   const note = `[… cut to the last ${tail} of ${joined.length} characters; not shown: ${gone.join(", ") || "none"}${partly ? `; partly shown: ${partly}` : ""}; read them in ${dir}]`;
-  return `${note}\n${joined.slice(-tail)}`;
+  return `${skipNote}${note}\n${shown}`;
 }
 
 /** The hub's daily journal files; agents may leave other notes in journal/ that sort after them by name. */

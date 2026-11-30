@@ -12,7 +12,7 @@ import {
 import { amendDecision, closeDecision, IGNORE, ignoreDecision, openDecision, overrideJudge, ownerPickedMenu, recentJudgeIds, routeDecision } from "./decisions";
 import { notify, openDecisionIds, pollReplies } from "./notify";
 import { RUN_LIMIT, STALLED, type Result, agentProcs, ask, buildPrompt, parseResult, quickAsk, runAgent, runLimits } from "./runner";
-import { writeRules } from "./rules";
+import { maybeCompactMemory, writeRules } from "./rules";
 import { backoffMinutes, CHECKED_FALLBACK_MIN, isNoChangeRoutine, MAX_WAKES, sameWaitAgain, tooManyWakes, waitMeta } from "./waits";
 import { allowedParallel, budget, canRunHeavy, ensureDisk, pressureOf, sample } from "./resources";
 import { homedir } from "node:os";
@@ -33,7 +33,7 @@ import { isWrite, runTool } from "../cloud/src/tools";
 import { cloudDeploy, startCloudBridge } from "./cloud";
 import { adoptCloudUrl, readHubToml } from "./sync";
 import { judgeAccuracy, level, needsApproval, noteStuckRoutine, proposeBatch, resolveProposals, retireUnrunnableCopy, retireUnrunnableProposed, routineParkedOnDecision, routineQueued, routinesAwaitingApproval, supersedeProposed } from "./autonomy";
-import { CODE, L, isEnglish, UPDATE_REQUEST, type UpdateState, setUpdateState, updateState, allowedClis, cliHintPatch, fleetClis, capOk, idTagFor, isPrimary, isCloudDeployHost, knownHostCaps, runningRev, setApprovalGate, setIdTag } from "./core";
+import { CODE, L, isEnglish, UPDATE_REQUEST, type UpdateState, setUpdateState, updateState, allowedClis, failoverAllowed, cliHintPatch, fleetClis, capOk, idTagFor, isPrimary, isCloudDeployHost, knownHostCaps, runningRev, setApprovalGate, setIdTag } from "./core";
 import { accountEnv, accountsStatus, classify, failoverAccount, networkBlocked, pendingLoginIds, pickAccount, reportFailure, reportNetworkBlock, retryLogins, submitLoginCode } from "./accounts";
 import { channelPrompt, channels, resolveChannels, updateChannel } from "./channels";
 import { shellBash } from "./shell";
@@ -207,8 +207,9 @@ async function processTask(path: string, cfg: Cfg, host: string) {
   const { meta, body } = readDoc(path);
   const wanted = allowedClis(meta, cfg);
   const installed = (c: string) => !!Bun.which(c);
+  const crossOk = failoverAllowed(meta, cfg);
   await sharedSecrets(cfg); // shared Claude keys decide which accounts exist
-  const first = pickAccount(cfg, wanted.filter(installed)) ?? failoverAccount(cfg, null, wanted, installed);
+  const first = pickAccount(cfg, wanted.filter(installed)) ?? failoverAccount(cfg, null, wanted, installed, crossOk);
   const agent = meta.agent || "lead";
   if (!first) { // no usable account right now → put it back, don't fail it
     await locked(async () => {
@@ -310,7 +311,7 @@ async function processTask(path: string, cfg: Cfg, host: string) {
     const failure = res.status === "failed" ? classify(out) : null;
     if (!failure) break;
     await reportFailure(acct, failure, out, cfg); // puts this account on cooldown / needs-login
-    const next: typeof first | null = hop < 4 ? failoverAccount(cfg, acct, wanted, installed) : null;
+    const next: typeof first | null = hop < 4 ? failoverAccount(cfg, acct, wanted, installed, crossOk) : null;
     if (next) {
       const was = `${acct.cli}/${acct.name}`;
       await locked(async () => {
@@ -371,9 +372,10 @@ async function processTask(path: string, cfg: Cfg, host: string) {
   } else if (res.status === "waiting") { // parked: the slot is free until the wait is over
     const w = waitMeta(res);
     const wakes = Number(meta.wakes ?? 0);
+    const waitBase = await parkedWaitBase(res.wait_check || undefined);
     // the owner's approval covers the whole task: a wait for CI before the approved merge must not revoke it
     writeDoc(P("tasks", "waiting", `${meta.id}.md`), { ...done, gate_override: meta.gate_override, waiting_since: meta.waiting_since || now(), parked_at: now(), wake_at: w.wake_at, wait_kind: w.kind, wakes: wakes ? String(wakes) : undefined,
-      waiting_on: res.waiting_on ?? "", wait_check: res.wait_check || undefined, wait_check_base: undefined, wait_note: res.summary?.trim() || meta.wait_note },
+      waiting_on: res.waiting_on ?? "", wait_check: res.wait_check || undefined, wait_check_base: waitBase, wait_note: res.summary?.trim() || meta.wait_note },
       body + runNote + `\n**Waiting on:** ${res.waiting_on ?? "?"} (${w.kind === "human" ? "wakes on the owner's answer or an event" : `check again ${w.wake_at}`})\n`);
     // a stage finished before the wait: bring it to the main chat like a result, once per new summary (a recheck with nothing new stays quiet)
     if (waitProgressIsNew(meta, res)) {
@@ -719,7 +721,7 @@ const runningIds = new Set<string>();
 
 /** Waits with a wait_check: the daemon runs it itself (no agent) with backoff 5 → 10 → 20 → 40 minutes; once its exit
  * code differs from the first run, the wait is over. Human waits are checked too: that is how an event (PR merged) wakes them. */
-const waitChecks = new Map<string, { cmd: string; base?: number; next: number; n: number }>();
+const waitChecks = new Map<string, { cmd: string; next: number; n: number }>();
 /** The host that parked a wait (it ran there), from the host_caps it recorded. */
 export const waitHost = (meta: Record<string, string | undefined>) => (meta.host_caps ?? "").split(",").find((c) => c.startsWith("host:"))?.slice(5);
 /** Which host runs a wait's check: the host that parked it always does (its local paths, Xcode, files only exist there);
@@ -738,6 +740,24 @@ function markWaitsReady(ids: Set<string>) {
     if (meta.wait_ready !== "yes") writeDoc(p, { ...meta, wait_ready: "yes" }, body);
   }
 }
+/** Run a wait_check once: its exit code, or undefined when it timed out. */
+export async function runWaitCheck(cmd: string, timeoutMs = 60_000): Promise<number | undefined> {
+  // Non-login: the service already carries the user's PATH, and sourcing their profile can cost seconds (conda, etc.).
+  const proc = Bun.spawn([shellBash(), "-c", cmd], { stdout: "ignore", stderr: "ignore", cwd: homedir() });
+  const timer = setTimeout(() => proc.kill(), timeoutMs);
+  const code = await proc.exited;
+  clearTimeout(timer);
+  return proc.signalCode ? undefined : code;
+}
+/** The baseline a parked wait is compared against, taken when it parks: the agent has just seen the condition unmet.
+ * Taking it at the daemon's first check instead lost a wait whose condition came true in between: T-11872 parked at
+ * 16:10:47 on `test -f …/done/T-11867.md`, T-11867 finished at 16:11:25, the first check recorded 0 as the baseline,
+ * and the check never "changed" again (T-J0186, 2026-11-29). Undefined (timed out) leaves it to the first check. */
+export async function parkedWaitBase(cmd: string | undefined, timeoutMs = 20_000): Promise<string | undefined> {
+  if (!cmd) return undefined;
+  const code = await runWaitCheck(cmd, timeoutMs);
+  return code === undefined ? undefined : `${code} ${cmd}`;
+}
 export async function checkWaits(now = Date.now(), everyMs?: number, host?: string, primary = true): Promise<Set<string>> {
   const ready = new Set<string>();
   const due: [string, string, string][] = [];
@@ -753,24 +773,18 @@ export async function checkWaits(now = Date.now(), everyMs?: number, host?: stri
     due.push([meta.id, meta.wait_check, p]);
   }
   await Promise.all(due.map(async ([id, cmd, path]) => {
-    // Non-login: the service already carries the user's PATH, and sourcing their profile can cost seconds (conda, etc.).
-    const proc = Bun.spawn([shellBash(), "-c", cmd], { stdout: "ignore", stderr: "ignore", cwd: homedir() });
-    const timer = setTimeout(() => proc.kill(), 60_000);
-    const code = await proc.exited;
-    clearTimeout(timer);
-    if (proc.signalCode) return; // timed out: no answer this round
+    const code = await runWaitCheck(cmd);
+    if (code === undefined) return; // timed out: no answer this round
     const prev = waitChecks.get(id);
     const same = prev && prev.cmd === cmd;
     const n = same ? prev.n + 1 : 0;
-    // The baseline is persisted in the task, so a daemon restart can't make a wait that finished meanwhile its new baseline.
-    let base = same ? prev.base : undefined;
-    if (base === undefined) {
-      const doc = existsSync(path) ? readDoc(path) : undefined;
-      const saved = doc?.meta.wait_check_base?.match(/^(-?\d+) ([\s\S]*)$/);
-      if (saved && saved[2] === cmd) base = Number(saved[1]);
-      else if (doc) writeDoc(path, { ...doc.meta, wait_check_base: `${code} ${cmd}` }, doc.body);
-    }
-    waitChecks.set(id, { cmd, base: base ?? code, next: now + (everyMs ?? backoffMinutes(n) * 60_000), n });
+    // The baseline lives in the task file only: parking writes it (parkedWaitBase), so neither a daemon restart nor an
+    // in-memory baseline left from an earlier park of the same check can stand in for it.
+    const doc = existsSync(path) ? readDoc(path) : undefined;
+    const saved = doc?.meta.wait_check_base?.match(/^(-?\d+) ([\s\S]*)$/);
+    const base = saved && saved[2] === cmd ? Number(saved[1]) : undefined;
+    if (base === undefined && doc) writeDoc(path, { ...doc.meta, wait_check_base: `${code} ${cmd}` }, doc.body);
+    waitChecks.set(id, { cmd, next: now + (everyMs ?? backoffMinutes(n) * 60_000), n });
     if (base !== undefined && code !== base) {
       ready.add(id); waitChecks.delete(id);
     }
@@ -792,11 +806,19 @@ const inQuietHours = (cfg: Cfg) => {
 const raisedDecision = (taskId: string) =>
   ["open", "closed"].some((dir) => list(P("decisions", dir)).some((p) => readDoc(p).meta.task === taskId));
 
+/** Work the owner asked for (chat, CLI, follow-ups of a menu they picked from): proof they are around again. */
+const ownerAsked = (m: Record<string, string>) => m.origin === "owner" || /^owner/.test(m.source ?? "");
+
 export function maybeProposeNext(cfg: Cfg, host: string, state: Record<string, string>) {
   if (cfg.idle?.enabled === false || inQuietHours(cfg)) return;
-  const busy = ["inbox", "active"].some((f) => list(P("tasks", f), /^T-.*\.md$/)
-    .some((p) => !readDoc(p).meta.parked));
-  if (busy || running > 0) { delete state.idle_since; return; }
+  const queued = ["inbox", "active"].flatMap((f) => list(P("tasks", f), /^T-.*\.md$/))
+    .map((p) => readDoc(p).meta).filter((m) => !m.parked);
+  if (queued.length || running > 0) {
+    delete state.idle_since;
+    // The owner is back (sent work, or picked items from a card): the next menu needs no extra back-off.
+    if (queued.some(ownerAsked)) delete state.idle_empty;
+    return;
+  }
   state.idle_since ??= new Date().toISOString();
   const idleMin = (Date.now() - Date.parse(state.idle_since)) / 60_000;
   if (idleMin < (cfg.idle?.after_minutes ?? 20)) return;
@@ -815,7 +837,12 @@ export function maybeProposeNext(cfg: Cfg, host: string, state: Record<string, s
   if (sinceLast < 15 * 60_000) return;
   // The cooldown above only covers a menu card that is still open. A run that found nothing worth asking raises no card,
   // so without this the next run fires every 15 minutes, each one a full model run that again answers "nothing new".
-  if (sinceLast < cooldown && state.last_idle_task && !raisedDecision(state.last_idle_task)) return;
+  // Each further empty run in a row doubles the wait (cooldown, 2x, 4x, then at most daily) until the owner is back:
+  // over a quiet weekend a fixed cooldown still meant ~5 full model runs a day that all answered "nothing new".
+  const empty = !!state.last_idle_task && !raisedDecision(state.last_idle_task);
+  const streak = Number(state.idle_empty ?? 0) || 0;
+  const day = 24 * 60 * 60_000;
+  if (empty && sinceLast < Math.min(cooldown * 2 ** streak, Math.max(cooldown, day))) return;
   if (cfg.idle?.mode === "explore") {
     // Owner 2026-11-25 (T-11170): an idle fleet finds its own work. The planner picks the next items from the team OKR
     // (memory/okr.md) and dispatches them as followups instead of asking the owner to choose from a menu.
@@ -827,6 +854,9 @@ Do not send a menu. If nothing qualifies, return done with one line saying why.`
       { agent, priority: "normal", source: "idle", extra: { kind: "explore" } });
     state.last_menu = new Date().toISOString();
     state.last_idle_task = id;
+    // An explore run hands out followups rather than raising a card, so "no card" is not "nothing found": keep its old
+    // fixed cooldown instead of growing the back-off.
+    state.idle_empty = "0";
     journal(host, `💤 fleet idle ${Math.round(idleMin)}m → ${id} ${agent} planning self-driven work`);
     return;
   }
@@ -835,6 +865,7 @@ Build the owner's next-action menu per your profile. Return needs_decision only 
     { agent: "chief-of-staff", priority: "high", source: "idle", extra: { kind: "menu" } });
   state.last_menu = new Date().toISOString();
   state.last_idle_task = id;
+  state.idle_empty = String(empty ? streak + 1 : 0);
   journal(host, `💤 fleet idle ${Math.round(idleMin)}m → ${id} chief-of-staff drafting a next-steps menu`);
 }
 
@@ -870,6 +901,7 @@ export async function tick(cfg: Cfg, background = false) {
     heartbeat(cfg, running, sample(cfg));
     if (primary) {
       runRoutines(cfg, host, primary);
+      try { const id = maybeCompactMemory(host); if (id) journal(host, `🗜 memory over budget → ${id} compaction`); } catch (e) { journal(host, `💥 memory compaction: ${e}`); }
       reapStale(cfg, host);
       wakeParents(host, ready);
       maybeSupervise(cfg, host);

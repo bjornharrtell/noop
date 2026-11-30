@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { checkpointFallback, checkpointRecoveryBody, due, recordRunLimit, validEvery, waitProgressIsNew } from "../src/cli";
@@ -244,6 +244,7 @@ test("quota/auth failover: same CLI's other account, then the other CLI, else no
   expect(failoverAccount(two, a, ["claude"], all)?.name).toBe("zz-test-b");
   const solo = { accounts: [{ cli: "claude", name: "zz-test-a" }, { cli: "codex", name: "zz-test-c" }] } as any;
   expect(failoverAccount(solo, a, ["claude"], all)?.cli).toBe("codex"); // claude-only (owner/hard) work still falls back
+  expect(failoverAccount(solo, a, ["claude"], all, (c) => c !== "codex")).toBeNull(); // member config excludes codex → wait
   expect(failoverAccount(solo, a, ["claude"], (c) => c === "claude")).toBeNull(); // codex not installed → requeue
   expect(failoverAccount(solo, { cli: "codex", name: "zz-test-c", dir: "" }, ["codex", "claude"], all)?.cli).toBe("claude");
 });
@@ -294,6 +295,22 @@ test("a release whose tests failed here is not installed again until origin move
   writeFileSync(f, "1c6ae5a\n");
   expect(updateRejected("1c6ae5a", f)).toBe(true); // the same bad release is skipped, no reinstall, no medic
   expect(updateRejected("d23c0de", f)).toBe(false); // a newer release is tried again
+});
+
+test("a release refused only on timeouts is retried after a cooldown", async () => {
+  const { mkdtempSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { updateRejected, TIMEOUT_RETRY_MS } = await import("../src/setup");
+  const f = join(mkdtempSync(join(tmpdir(), "noop-up-")), "update-rejected");
+  const now = 1_800_000_000_000;
+  writeFileSync(f, `1c6ae5a ${now} timeout\n`);
+  expect(updateRejected("1c6ae5a", f, now + TIMEOUT_RETRY_MS - 1)).toBe(true); // still cooling down
+  expect(updateRejected("1c6ae5a", f, now + TIMEOUT_RETRY_MS)).toBe(false); // load may have dropped: run the tests again
+  writeFileSync(f, `1c6ae5a ${now} failure\n`);
+  expect(updateRejected("1c6ae5a", f, now + TIMEOUT_RETRY_MS * 100)).toBe(true); // a real failure waits for the next release
+  writeFileSync(f, `1c6ae5a ${now} timeout\n`);
+  expect(updateRejected("d23c0de", f, now)).toBe(false); // a newer release is always tried
 });
 
 test("taskView shows the original ask, not daemon requeue notes", async () => {
@@ -361,6 +378,16 @@ test("recentChat: the channel before an owner message, without the message itsel
   const lines = recentChat("这个细节记录下来，以后都这样");
   expect(lines.slice(-3).map((l) => l.slice(8))).toEqual(["Kai (T-0115): 已补写 gpui-kit v0.9.0 的更新日志", "owner: 不行，得留下贡献者名单", "hub (T-0116): 收到，接着 T-0115 处理（T-0116）"]);
   expect(recentChat("x", { limit: 1 }).length).toBe(1);
+});
+
+test("recentChat: a timestamp is the machine's local time, not the UTC slice of the ISO string", async () => {
+  const { appendEvent, recentChat } = await import("../src/server");
+  const { hm } = await import("../src/core");
+  const ts = new Date().toISOString();
+  appendEvent({ from: "owner", kind: "owner", text: "时间显示", ts });
+  const line = recentChat("", { limit: 1 })[0];
+  expect(line.startsWith(`[${hm(ts)}]`)).toBe(true);
+  if (new Date(ts).getTimezoneOffset() !== 0) expect(line.slice(1, 6)).not.toBe(ts.slice(11, 16));
 });
 
 test("pickTask: a task no machine here can run (needs another OS) never holds back the ones behind it", async () => {
@@ -562,7 +589,7 @@ process.stdin.on("end", () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
-}, 5_000);
+}, 15_000); // under load the 60 ms kill can land while the child Bun is still starting and be lost; it then sleeps its 5 s out
 
 test("a failed run that already did work is not retried, however its text reads", async () => {
   // The medic reports connection errors in its own result text. Replaying a run that ran a tool would repeat its
@@ -710,6 +737,41 @@ test("checkWaits: a wait that finished while the daemon was down still wakes aft
   rmSync(flag, { force: true });
 });
 
+test("checkWaits: a wait whose condition came true before the daemon's first check still wakes (T-J0186)", async () => {
+  const { writeDoc, P } = await import("../src/core");
+  const { checkWaits, parkedWaitBase } = await import("../src/cli");
+  const flag = `${tmpdir()}/noop-waitcheck-p-${process.pid}`.replace(/\\/g, "/");
+  rmSync(flag, { force: true });
+  const cmd = `test -f ${flag}`;
+  // T-11872: parked at 16:10:47, the awaited task finished at 16:11:25, before the daemon first ran the check.
+  const base = await parkedWaitBase(cmd);
+  expect(base).toBe(`1 ${cmd}`);
+  writeDoc(P("tasks", "waiting", "T-9103.md"), { id: "T-9103", title: "wait", wait_kind: "event", wait_check: cmd, wait_check_base: base }, "x");
+  await Bun.write(flag, "1");
+  expect([...(await checkWaits(Date.now(), 1000))]).toContain("T-9103");
+  expect(await parkedWaitBase(undefined)).toBeUndefined();
+  rmSync(flag, { force: true });
+});
+
+test("checkWaits: a re-park of the same check uses its new baseline, not the daemon's old one", async () => {
+  const { writeDoc, readDoc, P } = await import("../src/core");
+  const { checkWaits } = await import("../src/cli");
+  const flag = `${tmpdir()}/noop-waitcheck-q-${process.pid}`.replace(/\\/g, "/");
+  rmSync(flag, { force: true });
+  const cmd = `test ! -f ${flag}`; // exits 0 until the flag exists
+  const path = P("tasks", "waiting", "T-9104.md");
+  writeDoc(path, { id: "T-9104", title: "wait", wait_kind: "event", wait_check: cmd }, "x");
+  const t0 = Date.now() + 10_000_000;
+  expect((await checkWaits(t0, 1000)).size).toBe(0); // first check records 0
+  expect(readDoc(path).meta.wait_check_base).toBe(`0 ${cmd}`);
+  // Woken some other way (timer), the agent re-parks on the same check after the flag appeared: parking records 1.
+  await Bun.write(flag, "1");
+  writeDoc(path, { id: "T-9104", title: "wait", wait_kind: "event", wait_check: cmd, wait_check_base: `1 ${cmd}` }, "x");
+  expect((await checkWaits(t0 + 2000, 1000)).size).toBe(0); // still 1: no change, the old in-memory 0 must not count
+  rmSync(flag, { force: true }); // now it changes back
+  expect([...(await checkWaits(t0 + 4000, 1000))]).toContain("T-9104");
+});
+
 test("Codex keeps the completed result before an empty hook turn and ignores tool output", async () => {
   const { codexMessages } = await import("../src/codex-output");
   const result = '```json\n{"status":"done","summary":"captured"}\n```';
@@ -817,6 +879,36 @@ test("lessons sent as a bare string are kept, not fatal", async () => {
   expect(() => remember("crashguard-test", { length: 2 } as any, "T-4")).not.toThrow(); // no write, no crash
 });
 
+test("agent memory over budget moves its oldest entries verbatim to a dated archive", async () => {
+  const { remember, P, today, AGENT_MEMORY_BUDGET, AGENT_MEMORY_KEEP } = await import("../src/core");
+  const dir = P("agents", "archive-test");
+  rmSync(dir, { recursive: true, force: true });
+  mkdirSync(dir, { recursive: true });
+  const f = join(dir, "memory.md");
+  const entries = Array.from({ length: 400 }, (_, i) => `- 经验 ${i} ${"字".repeat(10)} _(T-${i}, 2026-11-01)_`);
+  writeFileSync(f, `# archive-test memory\n\n## standing rule\nkeep me\n- curated rule without a remember() tag (T-1)\n\n${entries.join("\n")}\n`);
+  remember("archive-test", ["newest lesson"], "T-9");
+  const kept = readFileSync(f, "utf8");
+  expect(Buffer.byteLength(kept)).toBeLessThanOrEqual(AGENT_MEMORY_KEEP);
+  expect(kept).toContain("## standing rule\nkeep me"); // non-entry lines stay
+  expect(kept).toContain("- curated rule without a remember() tag (T-1)\n"); // a hand-written rule is not a lesson
+  expect(kept).toContain("- newest lesson _(T-9");
+  expect(kept).toContain(entries[399]);
+  expect(kept).not.toContain(entries[0]);
+  const archives = readdirSync(dir).filter((n) => n.startsWith(`memory-archive-${today()}`)).sort();
+  expect(archives.length).toBeGreaterThan(1); // more than 140 entries moved: split, each file < 150 lines
+  const moved = archives.map((n) => readFileSync(join(dir, n), "utf8"));
+  for (const m of moved) expect(m.split("\n").length).toBeLessThan(150);
+  const all = moved.join("\n");
+  for (const e of entries) expect(kept.includes(e) || all.includes(e)).toBe(true); // nothing is lost
+  // under budget: untouched
+  writeFileSync(f, "# small\n\n- one\n");
+  remember("archive-test", ["two"], "T-10");
+  expect(Buffer.byteLength(readFileSync(f, "utf8"))).toBeLessThan(AGENT_MEMORY_BUDGET);
+  expect(readFileSync(f, "utf8")).toContain("- one\n- two");
+  rmSync(dir, { recursive: true, force: true });
+});
+
 test("runsCheckHere: the host that parked a wait runs its check; the primary runs the rest it can", async () => {
   const { runsCheckHere } = await import("../src/cli");
   const mac = { host_caps: "os:macos,host:mbp", wait_check: "test -f /Users/j/done" };
@@ -857,6 +949,47 @@ test("readAll names the files that no longer fit instead of dropping them silent
     expect(first).not.toContain("c-taste.md"); // fully shown
     expect(out.endsWith("C".repeat(300))).toBe(true);
     expect(out.length).toBeLessThan(400 + first.length + 2);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("readAll keeps the named files and cuts the others first", async () => {
+  const { readAll } = await import("../src/core");
+  const dir = mkdtempSync(join(tmpdir(), "noop-readall-keep-"));
+  try {
+    writeFileSync(join(dir, "focus.md"), "F".repeat(200));
+    writeFileSync(join(dir, "lessons.md"), "L".repeat(300));
+    writeFileSync(join(dir, "principles.md"), "P".repeat(300));
+    writeFileSync(join(dir, "taste.md"), "T".repeat(300));
+    const out = readAll(dir, 560, ["principles.md", "focus.md"]);
+    const first = out.split("\n")[0];
+    expect(first).toContain("not inlined (logs and archives): lessons.md"); // an append-only log is named, never inlined
+    expect(out).not.toContain("L".repeat(10));
+    expect(out).toContain("partly shown: taste.md"); // alphabetical order alone would drop focus.md
+    expect(out).toContain("P".repeat(300));
+    expect(out.endsWith("F".repeat(200))).toBe(true);
+    const all = readAll(dir, 5000, ["principles.md"]);
+    expect(all).not.toContain("cut to the last"); // fits: everything shown, the kept file just moves to the end
+    expect(all.indexOf("### principles.md")).toBeGreaterThan(all.indexOf("### taste.md"));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("readAll cuts a kept file at its end, so its opening rules stay, and skips archives", async () => {
+  const { readAll } = await import("../src/core");
+  const dir = mkdtempSync(join(tmpdir(), "noop-readall-head-"));
+  try {
+    writeFileSync(join(dir, "principles.md"), ["HARD RULE", ...Array.from({ length: 40 }, (_, i) => `rule ${i}`), "CLOSING STATS"].join("\n"));
+    writeFileSync(join(dir, "focus.md"), "F".repeat(100));
+    writeFileSync(join(dir, "principles-archive-old.md"), "OLD".repeat(100));
+    writeFileSync(join(dir, "taste.md"), "T".repeat(100));
+    const out = readAll(dir, 300, ["principles.md", "focus.md"]);
+    expect(out).toContain("not inlined (logs and archives): principles-archive-old.md");
+    expect(out).not.toContain("OLDOLD");
+    expect(out).toContain("not shown: taste.md");
+    expect(out).toContain("partly shown: principles.md");
+    expect(out).toContain("### principles.md\nHARD RULE\nrule 0\n"); // the opening stays
+    expect(out).not.toContain("CLOSING STATS"); // the end goes
+    expect(out).toContain(`the rest of principles.md is cut; read ${join(dir, "principles.md")}`);
+    expect(out.endsWith("F".repeat(100))).toBe(true);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

@@ -70,7 +70,7 @@ import { parseHubMarkdown } from "./markdown";
 import { messageTags, taskTagId } from "./message-tags";
 import { type Channel, channelDigest, sortChannels } from "./channels";
 import { isRead, markRead, unreadEvents, toggleMessageRead, type MessageReadState as ReadState } from "./read";
-import { setupTray, type TrayChat } from "./tray";
+import { keepMainWindow, setupTray, type TrayChat } from "./tray";
 import { createTimelineWindow } from "./timeline";
 import { ShellUpdate } from "./shell-update";
 import { CHECK_EVERY_MS, createUpdates, shellLine, type ShellInfo, type UpdateState } from "./update";
@@ -121,6 +121,7 @@ import {
   SettingsItem,
   SettingsChoices,
   NumberField,
+  CodeField,
   PageHeader,
   pageContent,
   font,
@@ -1064,6 +1065,16 @@ type Outgoing = { id: string; ts: string; text: string; ref: string | null; file
 const MARKS = ["★", "◆", "▲", "●", "✦", "☾", "✿", "♪"];
 /** From this window width on, the app lays out for a desktop or tablet rather than a phone. */
 const WIDE = 860;
+/**
+ * A touch screen roomy both ways (iOS's regular width and height: iPhone Duo's inner display, an iPad mini upright)
+ * gets the sidebar beside the chat too, as Apple asks; a phone, or iPhone Duo's outer display, stays a phone.
+ */
+const ROOMY = 640;
+/** Whether the window lays out wide (the sidebar beside the pages) rather than as a phone. */
+const isWide = () => {
+  const { width, height } = windowSize();
+  return width >= WIDE || (touch && width >= ROOMY && height >= ROOMY);
+};
 
 function persona(from: string): { tint: string; mark: string } {
   const id = from.split("@")[0].toLowerCase();
@@ -1428,7 +1439,7 @@ function Message(props: {
     return [...(s?.active ?? []), ...(s?.recent ?? [])].find((t) => t.id === e.ref)?.grade;
   };
   const body = (
-    <View style={{ gap: 10 }}>
+    <View selectable style={{ gap: 10 }}>
       <Rich text={ask ? e.text.replace(/\n*^(?:建议：|Recommended: ).*$/m, "").trimEnd() : e.text} muted={e.kind === "system" && isHub(e.from)} context={about()} />
       <If when={graded()}>{(g) => <GradeLine testID={`msg-grade-${e.id}`} grade={g()} />}</If>
       <If when={e.attachments?.length}>
@@ -1443,7 +1454,7 @@ function Message(props: {
   const targeted = () => ask && !done() && props.target() === e.ref;
   const rec = recommended(e);
   // a phone has no width to spare: the avatar sits in the name's row, and the message takes the whole column
-  const wide = () => windowSize().width >= WIDE;
+  const wide = isWide;
   if (isHub(e.from) && !ask && e.kind === "system" && !e.attachments?.length)
     // top-aligned on one shared line height: baseline alignment drifts once the text carries an inline chip
     return (
@@ -1970,7 +1981,8 @@ function TaskDetail(props: { hub: Hub; id: string; wide: boolean; onFold?: (fold
       style={{ flex: 1 }}
       contentStyle={pageContent}
     >
-      <View style={{ width: "100%", maxWidth: size.column, alignSelf: "center", paddingHorizontal: props.wide ? 32 : 16, paddingTop: 24, paddingBottom: composerHeight() + 24 }}>
+      {/* one selection across the page's texts, so a drag can take several lines of the grade's notes */}
+      <View selectable style={{ width: "100%", maxWidth: size.column, alignSelf: "center", paddingHorizontal: props.wide ? 32 : 16, paddingTop: 24, paddingBottom: composerHeight() + 24 }}>
         <If when={t()} else={<Text style={{ fontSize: 15, color: colors.muted }}>{missing() ? L(`Can’t find ${props.id}.`, `找不到 ${props.id}。`) : L("Loading…", "读取中…")}</Text>}>
           <PageHeader testID="task-head">
             <Text style={{ userSelect: "text", fontSize: 20, fontWeight: "600", color: colors.text }}>{t()!.title}</Text>
@@ -2100,6 +2112,14 @@ const ago = (iso?: string) => { const s = since(iso); return s === L("just now",
 
 function MachineDetail(props: { hub: Hub; host: string; wide: boolean; onTask: (id: string) => void }) {
   const h = () => props.hub.status()?.hosts.find((x) => x.host === props.host);
+  const clisWithAccounts = () => [...new Set((h()?.accounts ?? []).map((a) => a.cli))];
+  // The owner pins how this machine signs in; "auto" fails over between subscription and API key by itself.
+  const wanted = signal<{ cli: string; mode: string } | null>(null);
+  const pending = () => { const w = wanted(); return w && (h()?.accounts ?? []).some((a) => a.cli === w.cli && (a.mode ?? "auto") !== w.mode) ? w.cli : ""; };
+  const switchAuth = async (cli: string, mode: string) => {
+    wanted.set({ cli, mode });
+    await props.hub.api("POST", "/api/fleet/auth", { host: props.host, cli, mode }).catch(() => {});
+  };
   const section = (title: string) => (
     <Text role="header" style={{ fontSize: 13, fontWeight: "600", color: colors.muted, marginTop: 24, marginBottom: 8 }}>{title}</Text>
   );
@@ -2165,13 +2185,44 @@ function MachineDetail(props: { hub: Hub; host: string; wide: boolean; onTask: (
                   <Each of={h()!.clis ?? []}>{(c) => <Badge label={c()} />}</Each>
                 </View>
               </If>
-              <Each of={h()!.accounts ?? []}>
-                {(a) => (
-                  <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
-                    <Text style={{ flex: 1, fontSize: 14.5, color: colors.text }}>{[a().cli, a().name, a().model].filter(Boolean).join(" · ")}</Text>
-                    <Badge label={`${ACCOUNT_STATE()[a().state]?.[0] ?? a().state}${a().until ? L(` until ${a().until!.slice(11, 16)}`, ` 至 ${a().until!.slice(11, 16)}`) : ""}`} variant={ACCOUNT_STATE()[a().state]?.[1] ?? "neutral"} />
-                  </View>
-                )}
+              <Each of={clisWithAccounts()} key={(c) => c}>
+                {(c) => {
+                  const list = () => (h()!.accounts ?? []).filter((a) => a.cli === c());
+                  const mode = () => list()[0]?.mode ?? "auto";
+                  // the built-in pair is pinned by kind (subscription login / settings.json key), named accounts by name
+                  const pinOf = (a: { name: string; auth?: string }) => a.name === "default" || a.name === "api" ? (a.auth ?? "oauth") : a.name;
+                  return (
+                    <View testID={`auth-${c()}`} style={{ gap: 6, marginTop: 4 }}>
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+                        <Text style={{ flex: 1, fontSize: 14.5, fontWeight: "600", color: colors.text }}>{c() === "claude" ? "Claude" : c() === "codex" ? "Codex" : c()}</Text>
+                        <If when={list().length > 1}>
+                          <Button size="sm" variant={mode() === "auto" ? "secondary" : "ghost"} disabled={mode() === "auto"}
+                            label={mode() === "auto" ? L("Auto switching", "自动切换中") : L("Switch automatically", "改回自动切换")}
+                            onPress={() => void switchAuth(c(), "auto")} testID={`auth-auto-${c()}`} />
+                        </If>
+                      </View>
+                      <Each of={list()}>
+                        {(a) => (
+                          <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+                            <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                              <Text style={{ fontSize: 14, color: colors.text, numberOfLines: 1 }}>
+                                {[a().auth === "api" ? L("API key", "API Key") : L("Subscription", "订阅"), a().name === "default" || a().name === "api" ? "" : a().name, a().model].filter(Boolean).join(" · ")}
+                              </Text>
+                              <Text style={{ userSelect: "text", fontSize: 12.5, color: colors.muted, numberOfLines: 1 }}>{a().identity ?? L("Account unknown", "账号未知")}</Text>
+                            </View>
+                            <If when={a().active} else={<If when={list().length > 1}>
+                              <Button size="sm" variant="secondary" label={L("Use", "使用")} onPress={() => void switchAuth(c(), pinOf(a()))} testID={`auth-use-${c()}-${a().name}`} />
+                            </If>}><Badge label={mode() === "auto" ? L("In use", "使用中") : L("Pinned", "已固定")} variant="info" /></If>
+                            <Badge label={`${ACCOUNT_STATE()[a().state]?.[0] ?? a().state}${a().until ? L(` until ${timeOf(a().until!)}`, ` 至 ${timeOf(a().until!)}`) : ""}`} variant={ACCOUNT_STATE()[a().state]?.[1] ?? "neutral"} />
+                          </View>
+                        )}
+                      </Each>
+                      <If when={pending() === c()}>
+                        <Text style={{ fontSize: 12.5, color: colors.muted }}>{L("Switching… the machine picks it up with its next sync.", "切换中…机器下次同步时生效。")}</Text>
+                      </If>
+                    </View>
+                  );
+                }}
               </Each>
             </View>
           </If>
@@ -3262,7 +3313,7 @@ const SETTINGS_TABS = () => [
 type SettingsTab = ReturnType<typeof SETTINGS_TABS>[number][0];
 
 /** The wide (desktop, tablet, wide browser) settings page. */
-function TeamSettings(props: { hub: Hub; push: Push; settings: Settings; wide: boolean; onRules: () => void; onConnection: () => void; onDisconnect: () => void }) {
+function TeamSettings(props: { hub: Hub; push: Push; settings: Settings; wide: boolean; onRules: () => void; onConnection: () => void; onDisconnect: () => void; onMachine: (host: string) => void }) {
   const { view, error, save } = props.settings;
   props.settings.load();
   const eff = () => view()?.effective;
@@ -3434,7 +3485,7 @@ function TeamSettings(props: { hub: Hub; push: Push; settings: Settings; wide: b
         </If>
         <If when={on("version")}>
         <Group title={L("Version", "版本")} hint={L("The code each machine runs. Updating makes every machine pull the latest code, and the primary also redeploys the server.", "每台机器运行的代码。更新会让所有机器拉取最新代码，主控机同时重新发布线上。")}>
-          <VersionRows hub={props.hub} />
+          <VersionRows hub={props.hub} onMachine={props.onMachine} />
         </Group>
         </If>
         <If when={on("rules")}>
@@ -3671,6 +3722,90 @@ const CLAUDE_HINT = () => L(
   "登录一次，所有机器共用：在任意一台电脑上运行 `claude setup-token`，把得到的令牌粘贴到这里。各机器优先使用订阅账号，额度用尽时自动改用 API Key，额度恢复后切回。未填写的项沿用各机器自己的登录和 ~/.claude/settings.json。",
 );
 
+/** Named Claude accounts, each stored as shared keys CLAUDE_ACCOUNT_<NAME>_TOKEN, or _API_KEY with an optional
+ *  _BASE_URL (src/accounts.ts namedAccounts). Every machine can use them; the machine page picks one or Auto. */
+const ACCOUNT_KEY = /^CLAUDE_ACCOUNT_([A-Z0-9]+(?:_[A-Z0-9]+)*?)_(TOKEN|API_KEY|BASE_URL)$/;
+function ClaudeAccounts(props: { settings: Settings }) {
+  const st = props.settings;
+  const list = () => {
+    const m = new Map<string, { name: string; kind: "oauth" | "api"; keys: string[] }>();
+    for (const k of st.secrets() ?? []) {
+      const x = k.name.match(ACCOUNT_KEY);
+      if (!x) continue;
+      const a = m.get(x[1]) ?? { name: x[1], kind: "api" as const, keys: [] };
+      if (x[2] === "TOKEN") a.kind = "oauth";
+      a.keys.push(k.name);
+      m.set(x[1], a);
+    }
+    return [...m.values()].sort((a, b) => a.name.localeCompare(b.name));
+  };
+  const open = signal(false);
+  const name = signal(""), kind = signal<"oauth" | "api">("oauth"), token = signal(""), key = signal(""), base = signal(""), note = signal("");
+  const clean = () => name().trim().toUpperCase().replace(/[^A-Z0-9]+/g, "_").replace(/^_+|_+$/g, "");
+  const ok = () => !!clean() && (kind() === "oauth" ? !!token().trim() : !!key().trim());
+  const reset = () => { name.set(""); kind.set("oauth"); token.set(""); key.set(""); base.set(""); note.set(""); };
+  const submit = async () => {
+    const n = clean();
+    if (!/^[A-Z]/.test(n)) return note.set(L("Start the name with a letter", "名称需以字母开头"));
+    if (list().some((a) => a.name === n)) return note.set(L(`“${n}” already exists`, `已经有「${n}」了`));
+    const p = `CLAUDE_ACCOUNT_${n}_`;
+    const done = kind() === "oauth" ? await st.putSecret(p + "TOKEN", token().trim())
+      : (await st.putSecret(p + "API_KEY", key().trim())) && (!base().trim() || (await st.putSecret(p + "BASE_URL", base().trim())));
+    if (done) { open.set(false); reset(); }
+  };
+  const remove = async (a: { name: string; keys: string[] }) => {
+    const r = await AlertDialog.show({
+      title: L(`Delete account ${a.name}?`, `删除账号 ${a.name}？`),
+      description: L("Machines stop using it at their next key refresh (within a minute).", "各机器在下次刷新密钥时（一分钟内）停止使用它。"),
+      actions: [{ id: "cancel", label: L("Cancel", "取消"), role: "cancel" }, { id: "delete", label: L("Delete", "删除"), role: "destructive" }],
+    });
+    if (r.action === "delete") for (const k of a.keys) await st.putSecret(k, null);
+  };
+  return (
+    <>
+      <Each of={list()} key={(a) => a.name}>
+        {(a) => (
+          <SettingsItem testID={`claude-account-${a().name}`} onPress={() => void remove(a())} style={{ flexDirection: "row", alignItems: "center" }}>
+            <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+              <Text style={{ fontSize: 14.5, color: colors.text, numberOfLines: 1 }}>{a().name.toLowerCase()}</Text>
+              <Text style={{ fontSize: 12.5, color: colors.faint, numberOfLines: 1 }}>{a().kind === "oauth" ? L("Subscription token", "订阅令牌") : a().keys.some((k) => k.endsWith("_BASE_URL")) ? L("API key + host", "API Key + Host") : "API Key"}</Text>
+            </View>
+            <SetSecretMark />
+          </SettingsItem>
+        )}
+      </Each>
+      <SetRow label={L("Add account", "添加账号")} tone="accent" leading={<Icon name="plus" size={16} tint={colors.info} />} onPress={() => { reset(); open.set(true); }} testID="claude-account-new" />
+      <FormDialog
+        testID="claude-account-editor"
+        open={open()}
+        onClose={() => open.set(false)}
+        title={L("Add Claude account", "添加 Claude 账号")}
+        subtitle={L("Every machine can use it; pick it on a machine's page. Keys are never shown again.", "所有机器都能使用，在机器详情页选择。保存后密钥不再显示。")}
+        footer={
+          <>
+            <View style={{ flex: 1 }} />
+            <Button label={L("Cancel", "取消")} variant="ghost" onPress={() => open.set(false)} testID="claude-account-cancel" />
+            <Button label={L("Add", "添加")} variant="primary" disabled={!ok()} onPress={() => void submit()} testID="claude-account-save" />
+          </>
+        }
+      >
+        <Field label={L("Name", "名称")} value={name()} onChange={(v) => { name.set(v); note.set(""); }} placeholder="work" testID="claude-account-name" autoFocus />
+        <Segmented value={kind()} onChange={(v) => kind.set(v)} fill
+          options={[{ value: "oauth", label: L("Subscription token", "订阅令牌") }, { value: "api", label: "API Key + Host" }] as const} />
+        <If when={kind() === "oauth"} else={
+          <>
+            <Field label="API Key" value={key()} onChange={key.set} masked testID="claude-account-key" />
+            <Field label="Host" value={base()} onChange={base.set} placeholder="https://api.anthropic.com" testID="claude-account-base" hint={L("Optional, for a gateway or proxy", "可选，用于网关或代理")} />
+          </>
+        }>
+          <Field label={L("Token", "令牌")} value={token()} onChange={token.set} masked testID="claude-account-token" hint={L("Run `claude setup-token` and paste what it prints", "运行 `claude setup-token`，粘贴输出的令牌")} />
+        </If>
+        <If when={note()}><Text style={{ fontSize: 13, color: colors.danger }}>{note()}</Text></If>
+      </FormDialog>
+    </>
+  );
+}
+
 /** The end of a stored key's row: masked dots and a chevron, the whole row opening its editor. */
 function SetSecretMark() {
   return (
@@ -3707,6 +3842,7 @@ function ClaudeKeyRows(props: { settings: Settings; editor?: boolean }) {
         </SettingsItem>
       )}
     </Each>
+    <ClaudeAccounts settings={st} />
     <If when={props.editor}>
       <SecretEditor settings={st} />
     </If>
@@ -4104,7 +4240,7 @@ function SecretEditor(props: { settings: Settings }) {
   );
 }
 
-function VersionRows(props: { hub: Hub }) {
+function VersionRows(props: { hub: Hub; onMachine?: (host: string) => void }) {
   const hosts = () => props.hub.status()?.hosts ?? [];
   // the lines age (waiting → not responding, finished → hidden): re-read the clock every few seconds
   const clock = signal(Date.now());
@@ -4159,8 +4295,8 @@ function VersionRows(props: { hub: Hub }) {
               label={h().host}
               badge={h().primary ? <PrimaryBadge host={h().host} /> : undefined}
               value={h().rev?.slice(0, 7) ?? L("Unknown", "未知")}
-              chevron={!!h().rev_url}
-              onPress={h().rev_url ? () => void openUrl(h().rev_url!).catch(() => {}) : undefined}
+              chevron={!!props.onMachine}
+              onPress={props.onMachine ? () => props.onMachine!(h().host) : undefined}
               testID={`version-${h().host}`}
               below={
                 <If when={line()}>
@@ -4413,7 +4549,7 @@ function PhoneSettings(props: { hub: Hub; push: Push; settings: Settings; onOpen
         <MediaDaysChoices settings={props.settings} />
       </Section>
       <Section title={L("Version", "版本")} hint={L("The code each machine runs. Updating makes every machine pull the latest code, and the primary also redeploys the server.", "每台机器运行的代码。更新会让所有机器拉取最新代码，主控机同时重新发布线上。")}>
-        <VersionRows hub={props.hub} />
+        <VersionRows hub={props.hub} onMachine={(host) => props.onOpen({ name: "host", host })} />
       </Section>
       <Section title={L("Account", "账号与连接")} hint={L("You stay signed in on this device and reconnect automatically next time.", "登录状态保存在这台设备上，下次打开自动连接。")}>
         <SetRow
@@ -4764,7 +4900,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
   const push = createPush(hub, settings.toast.show);
   const reads = createMessageReads(hub);
   const channels = createChannels(hub, reads);
-  const wide = () => windowSize().width >= WIDE;
+  const wide = isWide;
   const drawer = signal(false);
   const drawerDragging = signal(false);
   const drawerVisible = signal(false);
@@ -5926,7 +6062,8 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
                     if (!draft() && !attachments().length && !replyTo() && !reduceMotion()) LayoutAnimation.configureNext(LayoutAnimation.create(180, "easeInEaseOut", "opacity"));
                     focused.set(false);
                   }}
-                  onContentSizeChange={({ size: s }) => inputHeight.set(Math.min(220, Math.max(28, s.height)))}
+                  // the text's height, plus the 2 + 2 of padding below, or the last line scrolls under the bottom edge
+                  onContentSizeChange={({ size: s }) => inputHeight.set(Math.min(220, Math.max(28, s.height + 4)))}
                   placeholder={replyTo() ? L(`Reply to ${replyTo()}…`, `回复 ${replyTo()}…`) : scope() ? L(`Message #${scoped()?.name ?? scope()}`, `在 #${scoped()?.name ?? scope()} 里讨论…`) : wide() ? L("Tell the team what to do, e.g. review the open pull requests", "给团队下指令，例如：审查一遍待处理的 PR") : L("Tell the team what to do…", "给团队下指令…")}
                   class={platform.os === "ios" ? "placeholder:text-muted-foreground" : "placeholder:text-faint"}
                   style={{
@@ -6095,7 +6232,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
             when={wide()}
             else={<PhoneSettings hub={hub} push={push} settings={settings} onOpen={(x) => nav.push(x)} onDisconnect={props.onDisconnect} />}
           >
-            <TeamSettings hub={hub} push={push} settings={settings} wide={wide()} onRules={() => openRules(true)} onConnection={props.onConnection} onDisconnect={props.onDisconnect} />
+            <TeamSettings hub={hub} push={push} settings={settings} wide={wide()} onRules={() => openRules(true)} onConnection={props.onConnection} onDisconnect={props.onDisconnect} onMachine={(host) => nav.push({ name: "host", host })} />
           </If>
         );
       case "notify": return <PhoneNotify push={push} settings={settings} />;
@@ -6559,27 +6696,30 @@ function Login(props: { url: string; served: boolean; email: string; notice?: st
                 </>
               }
             >
-              <Field
-                label={L("Code", "验证码")}
-                value={code()}
-                onChange={onCode}
-                onSubmit={verify}
-                placeholder="········"
-                autoComplete="one-time-code"
-                autoFocus
-                big
-                testID="code"
-              />
-              <Field
-                label={L("Authenticator code", "两步验证码（验证器 App）")}
-                value={totp()}
-                onChange={onTotp}
-                onSubmit={verify}
-                placeholder="······"
-                keyboardType="number-pad"
-                big
-                testID="totp"
-              />
+              <View style={{ gap: 6 }}>
+                <FieldLabel label={L("Code", "验证码")} />
+                <CodeField
+                  length={CODE_LEN}
+                  validationType="alphanumeric"
+                  groups={2}
+                  value={code()}
+                  onChange={onCode}
+                  autoFocus
+                  accessibilityLabel={L(`Email code, ${CODE_LEN} letters and digits`, `邮箱验证码，${CODE_LEN} 位字母和数字`)}
+                  testID="code"
+                />
+              </View>
+              <View style={{ gap: 6 }}>
+                <FieldLabel label={L("Authenticator code", "两步验证码（验证器 App）")} />
+                <CodeField
+                  length={6}
+                  groups={2}
+                  value={totp()}
+                  onChange={onTotp}
+                  accessibilityLabel={L("Authenticator code, 6 digits", "两步验证码，6 位数字")}
+                  testID="totp"
+                />
+              </View>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
                 <View role="button" accessibilityLabel={L("Use another email", "换个邮箱")} onPress={() => { step.set("email"); error.set(""); }} hoverStyle={hovered()} style={{ height: 30, justifyContent: "center", paddingHorizontal: 8, borderRadius: 6 }}>
                   <Text style={{ fontSize: 14, color: colors.muted }}>{L("‹ Use another email", "‹ 换个邮箱")}</Text>
@@ -6660,6 +6800,7 @@ function Connected(props: { config: Config; openRef: string | null; onExpired: (
 function App() {
   if (hasWindow) {
     currentWindow().set({ title: "Noop", titleBar: { style: "hidden", height: size.bar } });
+    keepMainWindow();
   }
   Scrollbar.setTheme(scrollbarTheme);
   watchUpdates();

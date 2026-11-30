@@ -14,11 +14,11 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { gradeOf } from "../app/grading";
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import type { ServerWebSocket } from "bun";
-import { accountsInfo } from "./accounts";
+import { type AccountInfo, type AuthMode, AUTH_FILE, accountsInfo, validMode } from "./accounts";
 import { cliCommand, startModel } from "./runner";
-import { type Cfg, DATA, JOURNAL_DAY, L, P, _commitPush, isEnglish, allowedClis, hostName, hostPriority, locked, list, loadConfig, onlineHosts, readDoc, UPDATE_REQUEST } from "./core";
+import { type Cfg, DATA, JOURNAL_DAY, L, P, _commitPush, _pull, hm, isEnglish, allowedClis, hostName, hostPriority, locked, list, loadConfig, onlineHosts, readDoc, UPDATE_REQUEST } from "./core";
 import { mediaResponse, ownerAttachments, sniffImage, uploadId, uploadProblem } from "../cloud/src/uploads";
 import { timingSafeEqual } from "node:crypto";
 import { readable, validPath } from "../cloud/src/files";
@@ -109,7 +109,7 @@ export function recentChat(text = "", opts: { limit?: number; hours?: number; ch
   return evs.slice(-(opts.limit ?? 12)).map((e) => {
     const who = e.from === "owner" ? "owner" : e.from;
     const t = e.text.length > 700 ? `${e.text.slice(0, 700)}…` : e.text;
-    return `[${e.ts.slice(11, 16)}] ${who}${e.ref ? ` (${e.ref})` : ""}: ${t.replace(/\n+/g, " ⏎ ")}`;
+    return `[${hm(e.ts)}] ${who}${e.ref ? ` (${e.ref})` : ""}: ${t.replace(/\n+/g, " ⏎ ")}`;
   });
 }
 
@@ -210,7 +210,11 @@ function hostViews(active: TaskView[], finished: TaskView[]) {
     os: h.caps.find((c) => c.startsWith("os:"))?.slice(3),
     arch: h.caps.find((c) => c.startsWith("arch:"))?.slice(5),
     clis: h.caps.filter((c) => c.startsWith("cli:")).map((c) => c.slice(4)),
-    accounts: cfg && h.host === me ? (() => { try { return accountsInfo(cfg!).map((a) => ({ ...a, model: startModel(a.cli, cliCommand(a.cli, cfg!)) })); } catch { return undefined; } })() : undefined,
+    // every machine reports its own accounts in its heartbeat; this machine's are read live
+    accounts: (() => { try {
+      const list = (cfg && h.host === me ? accountsInfo(cfg) : (h.accounts ?? [])) as AccountInfo[];
+      return cfg ? list.map((a) => ({ ...a, model: startModel(a.cli, cliCommand(a.cli, cfg!)) })) : list;
+    } catch { return undefined; } })(),
     running: active.filter((t) => t.host === h.host).map((t) => ({ id: t.id, title: t.title, agent: t.agent, started: t.started, activity: h.activity?.[t.id] })),
     recent: finished.filter((t) => ran(t, h.host)).slice(0, 8).map((t) => ({ id: t.id, title: t.title, state: t.state, finished: t.finished ?? t.updated })),
   }));
@@ -369,6 +373,25 @@ export async function updateFleet(): Promise<string> {
   if (!updateHook) return "not available";
   const n = await updateHook();
   appendEvent({ from: "hub", kind: "system", text: L(`Told ${n} machine(s) to update to the latest code: idle ones update now, busy ones restart after their tasks finish; the designated cloud host also redeploys.`, `已通知 ${n} 台机器更新到最新代码：空闲的马上更新，有任务在跑的等跑完再重启；指定的云端发布机器同时重新发布线上。`) });
+  return "ok";
+}
+/** The owner pins how a machine signs in to a CLI (machine page): written to fleet/auth.json, which every machine
+ *  reads before picking an account, so the switch reaches it with its next pull. */
+export async function setHostAuth(host: unknown, cli: unknown, mode: unknown): Promise<string> {
+  if (typeof host !== "string" || !/^[\w.-]{1,64}$/.test(host)) return "host required";
+  if (cli !== "claude" && cli !== "codex") return "cli must be claude or codex";
+  if (!validMode(mode)) return "mode must be auto, oauth, api or an account name";
+  await locked(async () => {
+    await _pull().catch(() => {});
+    let all: Record<string, Record<string, string>> = {};
+    try { all = JSON.parse(readFileSync(AUTH_FILE(), "utf8")) ?? {}; } catch {}
+    all[host] = { ...(all[host] ?? {}), [cli]: mode as string };
+    if (mode === "auto") delete all[host][cli];
+    if (!Object.keys(all[host]).length) delete all[host];
+    mkdirSync(dirname(AUTH_FILE()), { recursive: true });
+    writeFileSync(AUTH_FILE(), JSON.stringify(all, null, 2));
+    await _commitPush(`fleet: ${host} ${cli} signs in with ${mode}`, { force: true });
+  });
   return "ok";
 }
 const AMEND_MS = 5 * 60_000;
@@ -568,6 +591,11 @@ export function startServer(cfg: Cfg, onOwnerTask: OwnerTask) {
         return typeof r === "string" ? json({ error: r }, 404) : json({ ok: true, channel: r });
       }
       if (url.pathname === "/api/fleet/update" && req.method === "POST") return json({ ok: true, result: await updateFleet() });
+      if (url.pathname === "/api/fleet/auth" && req.method === "POST") {
+        const b = (await req.json().catch(() => ({}))) as { host?: unknown; cli?: unknown; mode?: unknown };
+        const r = await setHostAuth(b.host, b.cli, b.mode);
+        return r === "ok" ? json({ ok: true }) : json({ error: r }, 400);
+      }
       if (url.pathname === "/api/media" && req.method === "POST") {
         const f = (await req.formData()).get("file") as File | null;
         if (!f) return json({ error: "file required" }, 400);
