@@ -73,8 +73,15 @@ zero-filled is never pushed, and a zero-filled copy from the server never replac
 daily snapshots in `<home>/memory-snapshots` (14 kept); both live beside the mirror and are never synced. Each repair or
 unrecoverable file is journaled once.
 
+Between tasks a governor holds new work while memory is under `resources.mem_min_pct` (10), the disk under
+`disk_hard_min_gb` (5) or the load per core above `load_high` (0.9); running work is never stopped. Every 6 hours it
+removes workspaces of closed tasks (after a day; unnamed folders after `scratch_idle_days`, 7) unless they hold
+unpushed work. Below `disk_min_gb` (30) or `disk_min_pct` (10) it cleans up in tiers (run logs older than 14 days, Rust
+incremental caches, `target/` of repos under `work_dirs` idle for `stale_repo_days`) and, if the disk stays low, sends
+one notice, repeated only after 6 hours or another 5 GB lost.
+
 Still to port from the TypeScript client: the richer chat actions (reopen,
-follow-up, duplicates), disk and load control, and the model-driven learning and proposal routines, whose prompts have to
+follow-up, duplicates), and the model-driven learning and proposal routines, whose prompts have to
 be rewritten for Copilot first.
 
 ### Where this port came from

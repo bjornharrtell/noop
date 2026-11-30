@@ -251,6 +251,7 @@ async fn watch_forever(c: &noop_agent::Ctx, agent: &dyn noop_agent::work::Agent,
 async fn work_forever(c: &noop_agent::Ctx, agent: &dyn noop_agent::work::Agent, host: &str, once: bool) {
     let mut last_beat = 0i64;
     let mut last_supervise = 0i64;
+    let mut last_held: Option<String> = None;
     loop {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -309,6 +310,23 @@ async fn work_forever(c: &noop_agent::Ctx, agent: &dyn noop_agent::work::Agent, 
                 Err(e) => eprintln!("supervisor: {e}"),
             }
         }
+        // the governor: reap closed tasks' workspaces, clean up a low disk, and hold new work while the machine is
+        // overloaded (running work is never stopped)
+        noop_agent::resources::ensure_disk(c, host, now).await;
+        let stats = noop_agent::resources::sample(c);
+        if let Err(why) = noop_agent::resources::may_start(&stats, &noop_agent::resources::limits(c)) {
+            if once {
+                fail(format!("not starting new work: {why}"))
+            }
+            let cause = why.split(" (").next().unwrap_or("").to_string();
+            if last_held.as_deref() != Some(cause.as_str()) {
+                println!("holding new work: {why}");
+                last_held = Some(cause);
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            continue;
+        }
+        last_held = None;
         match noop_agent::work::work_once(c, host, agent).await {
             Ok(Some(d)) => println!("{}: {}", d.id, d.result.lines().next().unwrap_or("").trim()),
             Ok(None) => {
