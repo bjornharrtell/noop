@@ -115,9 +115,12 @@ pub async fn step(ctx: &Ctx, host: &str, agent: &dyn Agent, wait_secs: u64) -> R
                 continue;
             }
         }
+        let mem = crate::context::relevant_memory(ctx, &text);
+        let mem = if mem.is_empty() { String::new() } else { format!("Relevant memory:\n{}\n\n", mem.join("\n")) };
         let prompt = format!(
-            "You are Noop, the owner's chief of staff, running on their machine. The owner wrote:\n\n{text}\n\n\
-{}\n\n\
+            "You are Noop, the owner's chief of staff, running on their machine. Now: {} {} (this machine's time). \
+The owner wrote:\n\n{text}\n\n\
+{mem}{}\n\n\
 Decide what this is:\n\
 - about an existing task, open or finished (a correction, \"again\", more requirements, the next step of it): amend that task;\n\
   amending a finished task reopens it under the same id\n\
@@ -128,6 +131,8 @@ Reply with ONE JSON object and nothing else:\n\
 {{\"action\":\"amend\",\"id\":\"T-0000\",\"text\":\"<one line to the owner>\"}}\n\
 or {{\"action\":\"task\",\"title\":\"<under 80 characters>\",\"details\":\"<what to do, as much context as helps>\",\"priority\":\"normal\",\"text\":\"<one line to the owner>\"}}\n\
 or {{\"action\":\"reply\",\"text\":\"<the answer, two or three sentences>\"}}.",
+            crate::work::today(),
+            crate::work::hhmm(),
             crate::followup::context(ctx)
         );
         match agent.run(&prompt, &ctx.mirror()).await {

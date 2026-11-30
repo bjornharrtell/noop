@@ -153,7 +153,8 @@ A second review, at **`74a2b35`** (*core: Archive only remembered lessons, not h
 
 Found in this review, not in upstream: task prompts carried only the task. Upstream's runner puts the agent's profile
 and memory, the policies and the owner's memory into every prompt; `context::prompt_context` now does the same, read
-from the mirror so a task in its own worktree gets it too.
+from the mirror so a task in its own worktree gets it too. The chat model also gets the time on this machine and up to 12 memory lines that share a
+word with the owner's message (`context::relevant_memory`, upstream brain.ts `context`).
 
 Not applicable: `d12f5c6` (rules.md, which this agent does not write), `bef0992` (wait checks), `35228b4` (the idle
 menu), `73ded85` (git self-update that runs the test suite; this agent installs released binaries), `12ad44f`,

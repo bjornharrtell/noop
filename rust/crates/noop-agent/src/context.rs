@@ -208,6 +208,70 @@ pub fn prompt_context(ctx: &Ctx, agent: &str) -> String {
     )
 }
 
+/// The words of a message that pick relevant memory: latin words of four letters or more, and CJK bigrams; 30 at most.
+fn words(text: &str) -> Vec<String> {
+    let lower = text.to_lowercase();
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |w: String| {
+        if !out.contains(&w) {
+            out.push(w);
+        }
+    };
+    let cs: Vec<char> = lower.chars().collect();
+    let mut i = 0;
+    while i < cs.len() {
+        if cs[i].is_ascii_lowercase() {
+            let start = i;
+            while i < cs.len() && (cs[i].is_ascii_lowercase() || cs[i].is_ascii_digit() || cs[i] == '-') {
+                i += 1;
+            }
+            if i - start >= 4 {
+                push(cs[start..i].iter().collect());
+            }
+        } else if ('\u{4e00}'..='\u{9fff}').contains(&cs[i]) {
+            let start = i;
+            while i < cs.len() && ('\u{4e00}'..='\u{9fff}').contains(&cs[i]) {
+                i += 1;
+            }
+            for k in start..i.saturating_sub(1) {
+                push(cs[k..k + 2].iter().collect());
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out.truncate(30);
+    out
+}
+
+/// Lines of memory/*.md (list items and table rows) that share a word with the owner's message, 12 at most, as the
+/// chat model sees them upstream (brain.ts `context`).
+pub fn relevant_memory(ctx: &Ctx, text: &str) -> Vec<String> {
+    let ws = words(text);
+    if ws.is_empty() {
+        return vec![];
+    }
+    let dir = ctx.mirror().join("memory");
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .map(|rd| rd.flatten().filter_map(|e| e.file_name().to_str().map(String::from)).filter(|n| n.ends_with(".md")).collect())
+        .unwrap_or_default();
+    names.sort();
+    let mut out = Vec::new();
+    for n in names {
+        let body = std::fs::read_to_string(dir.join(&n)).unwrap_or_default();
+        for l in body.lines().filter(|l| l.starts_with('-') || l.starts_with('|')) {
+            let low = l.to_lowercase();
+            if ws.iter().any(|w| low.contains(w.as_str())) {
+                out.push(format!("memory/{n}: {}", first_chars(l, 300)));
+                if out.len() == 12 {
+                    return out;
+                }
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,6 +281,19 @@ mod tests {
         std::fs::remove_dir_all(&d).ok();
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn memory_lines_that_share_a_word_with_the_message() {
+        // "fix", "the", "ci" are under four letters
+        assert_eq!(words("Fix the CI on arm64, and 发布版本 now"), ["arm64", "发布", "布版", "版本"]);
+        let h = tmp("rel");
+        let ctx = Ctx::new("http://127.0.0.1:9", "k", &h);
+        std::fs::create_dir_all(ctx.mirror().join("memory")).unwrap();
+        std::fs::write(ctx.mirror().join("memory/principles.md"), "# p\n- Releases wait for green arm64 builds\n- unrelated rule\nprose about arm64\n").unwrap();
+        let got = relevant_memory(&ctx, "why is arm64 slow");
+        assert_eq!(got, ["memory/principles.md: - Releases wait for green arm64 builds"]);
+        assert!(relevant_memory(&ctx, "hi").is_empty());
     }
 
     #[test]
