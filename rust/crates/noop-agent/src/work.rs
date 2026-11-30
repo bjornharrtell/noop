@@ -178,7 +178,12 @@ pub async fn work_once(ctx: &Ctx, host: &str, agent: &dyn Agent) -> Result<Optio
         ));
     }
 
-    let result = match agent.run(&prompt, &cwd).await {
+    let ran = agent.run(&prompt, &cwd).await;
+    // the owner may have added to the task while it ran (on any machine): take the newest body, so their words survive
+    let _ = crate::pull(ctx).await;
+    let body = read_doc(&active).map(|d| d.body).unwrap_or_else(|_| doc.body.clone());
+    let followed_up = body.trim() != doc.body.trim();
+    let result = match ran {
         Ok(r) => r,
         Err(e) => {
             // the claim is released so the task runs again; the failure is in the feed, not lost
@@ -190,7 +195,7 @@ pub async fn work_once(ctx: &Ctx, host: &str, agent: &dyn Agent) -> Result<Optio
             // a task that keeps failing stops looping and asks the owner how to go on
             let failures: u32 = meta.get("failures").and_then(|n| n.parse().ok()).unwrap_or(0) + 1;
             meta.insert("failures".into(), failures.to_string());
-            write_doc(&tasks_dir(ctx, "inbox").join(format!("{id}.md")), &meta, &doc.body)?;
+            write_doc(&tasks_dir(ctx, "inbox").join(format!("{id}.md")), &meta, &body)?;
             let msg = format!("[{host}] {id} failed: {}", first_line(&e));
             if failures >= 2 {
                 let question = format!("{id} keeps failing after {failures} runs: {}", first_line(&e));
@@ -209,6 +214,25 @@ pub async fn work_once(ctx: &Ctx, host: &str, agent: &dyn Agent) -> Result<Optio
             return Err(e);
         }
     };
+
+    if followed_up {
+        // not done yet: it runs again with the follow-up, this run's result as its context (the workspace stays)
+        let mut meta = doc.meta.clone();
+        meta.remove("claimed_by");
+        meta.remove("started");
+        meta.insert("resumed".into(), "yes".into());
+        let next = format!(
+            "{}\n\n## Run {} on {host}\n{}\n\nThe owner added to this task while that run was going: act on their follow-up now.\n",
+            body.trim_end(),
+            chrono_like_now(),
+            result.trim()
+        );
+        write_doc(&tasks_dir(ctx, "inbox").join(format!("{id}.md")), &meta, &next)?;
+        std::fs::remove_file(&active).ok();
+        journal(ctx, host, &format!("{id} runs again with the owner's follow-up"));
+        crate::commit(ctx, &format!("[{host}] {id} again with follow-up")).await?;
+        return Ok(Some(Done { id, result }));
+    }
 
     let done = tasks_dir(ctx, "done").join(format!("{id}.md"));
     let mut meta = doc.meta.clone();

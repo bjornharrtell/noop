@@ -185,3 +185,74 @@ async fn a_question_is_only_answered() {
 
     std::fs::remove_dir_all(h).ok();
 }
+
+async fn send(base: &str, session: &str, body: serde_json::Value) {
+    let r = reqwest::Client::new().post(format!("{base}/api/messages")).bearer_auth(session).json(&body).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+}
+
+fn done_task(ctx: &Ctx, id: &str, title: &str) {
+    let mut meta = std::collections::BTreeMap::new();
+    for (k, v) in [("id", id), ("title", title), ("status", "done"), ("finished", "2026-11-29T10:00:00Z")] {
+        meta.insert(k.to_string(), v.to_string());
+    }
+    noop_agent::work::write_doc(&ctx.mirror().join(format!("tasks/done/{id}.md")), &meta, "the request\n\n## Result\n\nshipped").unwrap();
+}
+
+/// Never asked: a message written on a task's page goes to that task without the model.
+struct Unused;
+
+impl Agent for Unused {
+    fn run<'a>(&'a self, _p: &'a str, _c: &'a Path) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+        Box::pin(async { Err("the model should not be asked".to_string()) })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_on_a_finished_task_reopens_it() {
+    let base = server().await;
+    let h = home("reopen");
+    let ctx = Ctx::new(&base, "k", &h);
+    let session = owner_session(&ctx).await;
+    done_task(&ctx, "T-0007", "Write the release notes");
+    noop_agent::commit(&ctx, "plan").await.unwrap();
+
+    send(&base, &session, json!({ "text": "also mention the new login", "reply_to": "T-0007" })).await;
+    let step = bridge::step(&ctx, "host-a", &Unused, 0).await.unwrap();
+    assert_eq!(step.answered, 1);
+    let doc = noop_agent::work::read_doc(&ctx.mirror().join("tasks/inbox/T-0007.md")).expect("back in the inbox, same id");
+    assert!(doc.body.contains("> also mention the new login"), "{}", doc.body);
+    assert!(doc.body.contains("shipped"), "the earlier run stays as context");
+    assert!(!ctx.mirror().join("tasks/done/T-0007.md").exists());
+    std::fs::remove_dir_all(h).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_model_can_amend_a_task_and_duplicates_are_folded_in() {
+    let base = server().await;
+    let h = home("amend");
+    let ctx = Ctx::new(&base, "k", &h);
+    let session = owner_session(&ctx).await;
+    noop_agent::work::queue_task(&ctx, "Fix the flaky login test", "races on CI", "normal", "lead", "owner").unwrap();
+    noop_agent::commit(&ctx, "plan").await.unwrap();
+
+    // the model names the task
+    send(&base, &session, json!({ "text": "it also fails on macOS" })).await;
+    let amend = r#"{"action":"amend","id":"T-0001","text":"Added to T-0001."}"#;
+    assert_eq!(bridge::step(&ctx, "host-a", &Decides(amend), 0).await.unwrap().answered, 1);
+    assert!(std::fs::read_to_string(ctx.mirror().join("tasks/inbox/T-0001.md")).unwrap().contains("> it also fails on macOS"));
+
+    // the model asks for a new task that is the same work: it goes into the open one
+    send(&base, &session, json!({ "text": "fix the flaky login test, it blocks the release" })).await;
+    let dup = r#"{"action":"task","title":"Fix flaky login test","details":"x","priority":"high"}"#;
+    assert_eq!(bridge::step(&ctx, "host-a", &Decides(dup), 0).await.unwrap().answered, 1);
+    assert!(!ctx.mirror().join("tasks/inbox/T-0002.md").exists(), "no second task");
+    assert!(std::fs::read_to_string(ctx.mirror().join("tasks/inbox/T-0001.md")).unwrap().contains("it blocks the release"));
+
+    // the model's task is created when nothing like it is open; the prompt listed the open task
+    send(&base, &session, json!({ "text": "write the blog post about loom" })).await;
+    let new = r#"{"action":"task","title":"Write the loom blog post","details":"x","priority":"normal"}"#;
+    assert_eq!(bridge::step(&ctx, "host-a", &Decides(new), 0).await.unwrap().answered, 1);
+    assert!(ctx.mirror().join("tasks/inbox/T-0002.md").is_file());
+    std::fs::remove_dir_all(h).ok();
+}

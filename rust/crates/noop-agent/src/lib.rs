@@ -30,6 +30,7 @@ pub mod supervisor;
 pub mod workspaces;
 pub mod integrity;
 pub mod resources;
+pub mod followup;
 pub mod decisions;
 pub mod heartbeat;
 

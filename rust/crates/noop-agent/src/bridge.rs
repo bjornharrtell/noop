@@ -79,15 +79,28 @@ pub async fn step(ctx: &Ctx, host: &str, agent: &dyn Agent, wait_secs: u64) -> R
         if text.trim().is_empty() {
             continue;
         }
+        // written on a task's page or in reply to it: it belongs to that task, as the owner chose; no guess needed
+        let on_task = item.get("event").and_then(|e| e.get("ref")).and_then(|r| r.as_str()).filter(|r| r.starts_with("T-"));
+        if let Some(id) = on_task {
+            if follow_up(ctx, host, id, &text, None).await? {
+                out.answered += 1;
+                continue;
+            }
+        }
         let prompt = format!(
             "You are Noop, the owner's chief of staff, running on their machine. The owner wrote:\n\n{text}\n\n\
+{}\n\n\
 Decide what this is:\n\
-- real work (fix, build, investigate, review, prepare a release: anything that takes more than a minute) means a task\n\
-- a question, a status check or small talk means an answer\n\
+- about an existing task, open or finished (a correction, \"again\", more requirements, the next step of it): amend that task;\n\
+  amending a finished task reopens it under the same id\n\
+- new real work (fix, build, investigate, review, prepare a release: anything that takes more than a minute) means a task\n\
+- a question, a status check or small talk means an answer, from the tasks above when it is about them\n\
 Merging, releasing, publishing and touching credentials are the owner's call: still create the task, and its run asks.\n\
 Reply with ONE JSON object and nothing else:\n\
-{{\"action\":\"task\",\"title\":\"<under 80 characters>\",\"details\":\"<what to do, as much context as helps>\",\"priority\":\"normal\",\"text\":\"<one line to the owner>\"}}\n\
-or {{\"action\":\"reply\",\"text\":\"<the answer, two or three sentences>\"}}."
+{{\"action\":\"amend\",\"id\":\"T-0000\",\"text\":\"<one line to the owner>\"}}\n\
+or {{\"action\":\"task\",\"title\":\"<under 80 characters>\",\"details\":\"<what to do, as much context as helps>\",\"priority\":\"normal\",\"text\":\"<one line to the owner>\"}}\n\
+or {{\"action\":\"reply\",\"text\":\"<the answer, two or three sentences>\"}}.",
+            crate::followup::context(ctx)
         );
         match agent.run(&prompt, &ctx.mirror()).await {
             Ok(answer) => {
@@ -100,8 +113,24 @@ or {{\"action\":\"reply\",\"text\":\"<the answer, two or three sentences>\"}}."
                     .map(str::trim)
                     .filter(|t| !t.is_empty())
                     .map(str::to_string);
-                if action == "task" {
+                if action == "amend" {
+                    let id = json.as_ref().and_then(|j| j.get("id")).and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                    if follow_up(ctx, host, &id, &text, text_to_owner.as_deref()).await? {
+                        out.answered += 1;
+                        continue;
+                    }
+                    // no such task: the message still must not be lost, so it becomes one below
+                }
+                if action == "task" || action == "amend" {
                     let title = json.as_ref().and_then(|j| j.get("title")).and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                    let title = if title.is_empty() && action == "amend" { first_line(&text) } else { title };
+                    // the same work as an open task goes into that task instead of becoming a second one
+                    if let Some((dup, _)) = (!title.is_empty()).then(|| crate::followup::similar_open(ctx, &title)).flatten() {
+                        if follow_up(ctx, host, &dup, &text, None).await? {
+                            out.answered += 1;
+                            continue;
+                        }
+                    }
                     if !title.is_empty() {
                         let details = json.as_ref().and_then(|j| j.get("details")).and_then(|v| v.as_str()).unwrap_or("").to_string();
                         let priority = json.as_ref().and_then(|j| j.get("priority")).and_then(|v| v.as_str()).unwrap_or("normal");
@@ -133,6 +162,21 @@ or {{\"action\":\"reply\",\"text\":\"<the answer, two or three sentences>\"}}."
     save_cursor(ctx, after)?;
     out.after = after;
     Ok(out)
+}
+
+/// Add the owner's message to task `id` and tell them where it went. False when there is no such task.
+async fn follow_up(ctx: &Ctx, host: &str, id: &str, text: &str, said: Option<&str>) -> Result<bool, String> {
+    crate::pull(ctx).await?;
+    let Some((what, title)) = crate::followup::add(ctx, id, text)? else { return Ok(false) };
+    let (log, line) = match &what {
+        crate::followup::Added::Added => (format!("owner added to {id}"), format!("Added to {id}: {title}")),
+        crate::followup::Added::Reopened => (format!("{id} reopened by the owner"), format!("Reopened {id}: {title}")),
+        crate::followup::Added::Answered(card) => (format!("{card} answered from chat for {id}"), format!("Answered {card}; {id} continues: {title}")),
+    };
+    journal(ctx, host, &format!("💬 {log}: {}", first_line(text)));
+    crate::commit(ctx, &format!("[{host}] chat follow-up {id}")).await?;
+    reply(ctx, host, said.filter(|s| !s.trim().is_empty()).unwrap_or(&line)).await?;
+    Ok(true)
 }
 
 /// Post a chat message from this machine, the way the app shows an answer.

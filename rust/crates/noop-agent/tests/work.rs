@@ -142,3 +142,34 @@ async fn a_repo_task_runs_in_its_own_worktree() {
 
     std::fs::remove_dir_all(h).ok();
 }
+
+/// Adds an owner follow-up to the running task, the way the bridge on another machine would, before answering.
+struct FollowedUp(Ctx);
+
+impl Agent for FollowedUp {
+    fn run<'a>(&'a self, _prompt: &'a str, _cwd: &'a Path) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+        Box::pin(async move {
+            noop_agent::pull(&self.0).await.unwrap();
+            noop_agent::followup::add(&self.0, "T-0004", "and the changelog").unwrap().unwrap();
+            noop_agent::commit(&self.0, "follow-up").await.unwrap();
+            Ok("first pass done".to_string())
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_follow_up_during_a_run_makes_it_run_again() {
+    let base = server().await;
+    let (ha, hb) = (home("f"), home("g"));
+    let a = Ctx::new(&base, "k", &ha);
+    let b = Ctx::new(&base, "k", &hb);
+    task(&a, "T-0004", "update the docs", "normal");
+    noop_agent::commit(&a, "plan").await.unwrap();
+
+    work::work_once(&a, "host-a", &FollowedUp(b)).await.unwrap().expect("a task ran");
+    let doc = work::read_doc(&a.mirror().join("tasks/inbox/T-0004.md")).expect("queued again, not done");
+    assert!(doc.body.contains("> and the changelog"), "{}", doc.body);
+    assert!(doc.body.contains("first pass done"), "the run is its context");
+    assert!(!a.mirror().join("tasks/done/T-0004.md").exists());
+    for h in [ha, hb] { std::fs::remove_dir_all(h).ok(); }
+}

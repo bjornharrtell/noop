@@ -80,8 +80,13 @@ unpushed work. Below `disk_min_gb` (30) or `disk_min_pct` (10) it cleans up in t
 incremental caches, `target/` of repos under `work_dirs` idle for `stale_repo_days`) and, if the disk stays low, sends
 one notice, repeated only after 6 hours or another 5 GB lost.
 
-Still to port from the TypeScript client: the richer chat actions (reopen,
-follow-up, duplicates), and the model-driven learning and proposal routines, whose prompts have to
+A task is one conversation. A message written on a task's page goes to that task without asking the model; otherwise
+the model sees the open and recently finished tasks and may answer `amend` with a task id. A follow-up is appended to a
+queued or running task (a running one runs again with it when the current run ends), reopens a finished or blocked
+task under the same id, or answers the decision card a blocked task waits on. A new task whose title shares most of its
+words with an open task is added to that task instead.
+
+Still to port from the TypeScript client: the model-driven learning and proposal routines, whose prompts have to
 be rewritten for Copilot first.
 
 ### Where this port came from
