@@ -90,6 +90,23 @@ pub async fn step(ctx: &Ctx, host: &str, agent: &dyn Agent, wait_secs: u64) -> R
         if text.trim().is_empty() {
             continue;
         }
+        // an answer to a decision card or a proposals batch: by its ref (a card's buttons) or a leading id (`D-0001 A`)
+        let event_ref = item.get("event").and_then(|e| e.get("ref")).and_then(|r| r.as_str()).unwrap_or("");
+        if let Some((card, answer)) = card_answer(event_ref, &text) {
+            crate::pull(ctx).await?;
+            let applied = if card.starts_with('P') {
+                crate::proposals::resolve(ctx, &card, &answer, "owner")?
+            } else {
+                crate::decisions::answer(ctx, &card, &answer, "owner", "")?
+            };
+            if applied {
+                journal(ctx, host, &format!("💬 {card} answered by the owner: {}", first_line(&answer)));
+                crate::commit(ctx, &format!("[{host}] answer {card}")).await?;
+                out.answered += 1;
+                continue;
+            }
+            // not an open card here (already answered, or words without a pick): the message goes on as chat
+        }
         // written on a task's page or in reply to it: it belongs to that task, as the owner chose; no guess needed
         let on_task = item.get("event").and_then(|e| e.get("ref")).and_then(|r| r.as_str()).filter(|r| r.starts_with("T-"));
         if let Some(id) = on_task {
@@ -173,6 +190,21 @@ or {{\"action\":\"reply\",\"text\":\"<the answer, two or three sentences>\"}}.",
     save_cursor(ctx, after)?;
     out.after = after;
     Ok(out)
+}
+
+/// The card an owner message answers, and the answer: `ref` `D-0001` with text `A`, or text `D-0001 A`.
+pub fn card_answer(event_ref: &str, text: &str) -> Option<(String, String)> {
+    let is_card = |s: &str| {
+        let b = s.as_bytes();
+        s.len() == 6 && (b[0] == b'D' || b[0] == b'P') && b[1] == b'-' && s[2..].bytes().all(|c| c.is_ascii_digit())
+    };
+    let t = text.trim();
+    let first = t.split_whitespace().next().unwrap_or("").trim_end_matches([':', '：', ',']);
+    if is_card(first) {
+        let rest = t[t.find(first).unwrap_or(0) + first.len()..].trim_start_matches([':', '：', ',']).trim();
+        return (!rest.is_empty()).then(|| (first.to_string(), rest.to_string()));
+    }
+    (is_card(event_ref) && !t.is_empty()).then(|| (event_ref.to_string(), t.to_string()))
 }
 
 /// Add the owner's message to task `id` and tell them where it went. False when there is no such task.
@@ -289,4 +321,19 @@ fn json_object(s: &str) -> Option<serde_json::Value> {
     let start = s.find('{')?;
     let end = s[start..].rfind('}')? + start;
     serde_json::from_str(&s[start..=end]).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn card_answers() {
+        assert_eq!(card_answer("D-0001", "A"), Some(("D-0001".into(), "A".into())));
+        assert_eq!(card_answer("", "D-0002 B: but later"), Some(("D-0002".into(), "B: but later".into())));
+        assert_eq!(card_answer("", "P-0003: 1,3"), Some(("P-0003".into(), "1,3".into())));
+        assert_eq!(card_answer("T-0001", "A"), None);
+        assert_eq!(card_answer("", "what about D-0001?"), None);
+        assert_eq!(card_answer("", "D-0001"), None, "an id alone answers nothing");
+    }
 }

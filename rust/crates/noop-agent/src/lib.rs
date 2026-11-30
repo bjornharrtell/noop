@@ -33,6 +33,7 @@ pub mod resources;
 pub mod followup;
 pub mod cancel;
 pub mod security;
+pub mod proposals;
 pub mod decisions;
 pub mod heartbeat;
 

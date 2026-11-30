@@ -318,6 +318,19 @@ async fn work_forever(c: &noop_agent::Ctx, agent: &dyn noop_agent::work::Agent, 
                 Err(e) => eprintln!("supervisor: {e}"),
             }
         }
+        // proposed follow-ups become one numbered card for the owner (primary only; local unless a card is sent)
+        if noop_agent::heartbeat::is_primary(c, host) {
+            match noop_agent::proposals::propose_batch(c, host, now) {
+                Ok(Some(b)) => {
+                    let _ = noop_agent::commit(c, &format!("[{host}] {} proposals", b.id)).await;
+                    if let Err(e) = noop_agent::proposals::announce(c, host, &b).await {
+                        eprintln!("proposals: {e}");
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => eprintln!("proposals: {e}"),
+            }
+        }
         // the governor: reap closed tasks' workspaces, clean up a low disk, and hold new work while the machine is
         // overloaded (running work is never stopped)
         noop_agent::resources::ensure_disk(c, host, now).await;

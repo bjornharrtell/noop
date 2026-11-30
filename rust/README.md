@@ -96,8 +96,15 @@ machine: runs `noop security`, then a read-only look at the computer, and writes
 `[routines.<name>] enabled = false` turns one off. `noop security` alone checks 2FA, the allow-list, sign-in sessions
 and failed sign-ins on the server, and this machine's key and file permissions; it exits 1 on a high-risk finding.
 
-Still to port from the TypeScript client: the model-driven learning and proposal routines, whose prompts have to
-be rewritten for Copilot first.
+Answering a decision card in the app (its buttons, or a message starting `D-0001 A`) closes the card and resumes the
+task it blocked. A run that finds more work than it was asked for ends with a `followups` block; under `[autonomy]
+level = "onboarding"` (the default) those tasks wait in `tasks/proposed/`, and the primary gathers them into one
+numbered card (`P-0001`, after 15 minutes or five proposals). The owner answers `1,3`, `all` or `none` (a note after a
+colon goes to the picked tasks); picked tasks are queued and the rest go to `tasks/rejected/`. `assisted` queues
+follow-ups directly unless `assisted_approve_followups = true`; `autonomous` always does.
+
+Still to port from the TypeScript client: the model-driven learning routine, whose prompts have to be rewritten for
+Copilot first.
 
 ### Where this port came from
 

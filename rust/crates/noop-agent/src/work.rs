@@ -63,7 +63,7 @@ fn tasks_dir(ctx: &Ctx, kind: &str) -> PathBuf {
 /// The next free task id, `T-0001` style, after whatever is in inbox, active and done.
 pub fn next_task_id(ctx: &Ctx) -> String {
     let mut max = 0u32;
-    for kind in ["inbox", "active", "done", "blocked", "rejected"] {
+    for kind in ["inbox", "active", "done", "blocked", "rejected", "proposed", "failed"] {
         let Ok(rd) = std::fs::read_dir(tasks_dir(ctx, kind)) else { continue };
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
@@ -163,7 +163,7 @@ pub async fn work_once(ctx: &Ctx, host: &str, agent: &dyn Agent) -> Result<Optio
     let doc = read_doc(&active)?;
     let id = doc.meta.get("id").cloned().unwrap_or_else(|| "T-?".into());
     let title = doc.meta.get("title").cloned().unwrap_or_default();
-    let mut prompt = format!("{title}\n\n{}", doc.body.trim());
+    let mut prompt = format!("{title}\n\n{}\n\n{}", doc.body.trim(), crate::proposals::PROMPT_NOTE);
     // a repo task runs in its own worktree, never in the owner's checkout
     let repo = doc.meta.get("repo").cloned();
     let (c2, id2, repo2) = (ctx.clone(), id.clone(), repo.clone());
@@ -257,6 +257,15 @@ pub async fn work_once(ctx: &Ctx, host: &str, agent: &dyn Agent) -> Result<Optio
         journal(ctx, host, &format!("{id} runs again with the owner's follow-up"));
         crate::commit(ctx, &format!("[{host}] {id} again with follow-up")).await?;
         return Ok(Some(Done { id, result }));
+    }
+
+    // work the run found but was not asked for: proposed to the owner (or queued, by the autonomy level)
+    let followups = crate::proposals::parse_followups(&result);
+    let result = crate::proposals::strip_followups(&result);
+    if !followups.is_empty() {
+        let ids = crate::proposals::file_followups(ctx, &id, &followups)?;
+        let how = if crate::proposals::followups_need_approval(ctx) { "proposed" } else { "queued" };
+        journal(ctx, host, &format!("↳ {id} {how} follow-ups {}", ids.join(", ")));
     }
 
     let done = tasks_dir(ctx, "done").join(format!("{id}.md"));

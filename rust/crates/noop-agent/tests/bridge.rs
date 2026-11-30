@@ -256,3 +256,26 @@ async fn the_model_can_amend_a_task_and_duplicates_are_folded_in() {
     assert!(ctx.mirror().join("tasks/inbox/T-0002.md").is_file());
     std::fs::remove_dir_all(h).ok();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn answering_a_card_in_the_app_resumes_its_task() {
+    let base = server().await;
+    let h = home("card");
+    let ctx = Ctx::new(&base, "k", &h);
+    let session = owner_session(&ctx).await;
+    let put = |rel: &str, kv: &[(&str, &str)], body: &str| {
+        let meta: std::collections::BTreeMap<String, String> = kv.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        noop_agent::work::write_doc(&ctx.mirror().join(rel), &meta, body).unwrap();
+    };
+    put("tasks/blocked/T-0001.md", &[("id", "T-0001"), ("title", "release"), ("decision", "D-0001")], "ship it");
+    put("decisions/open/D-0001.md", &[("id", "D-0001"), ("task", "T-0001"), ("question", "Release now?")], "Release now?");
+    noop_agent::commit(&ctx, "plan").await.unwrap();
+
+    // the card's button sends the letter with the card as its ref
+    send(&base, &session, json!({ "text": "A", "reply_to": "D-0001" })).await;
+    assert_eq!(bridge::step(&ctx, "host-a", &Unused, 0).await.unwrap().answered, 1);
+    let closed = noop_agent::work::read_doc(&ctx.mirror().join("decisions/closed/D-0001.md")).expect("the card is closed");
+    assert_eq!(closed.meta.get("answer").map(String::as_str), Some("A"));
+    assert!(std::fs::read_to_string(ctx.mirror().join("tasks/inbox/T-0001.md")).unwrap().contains("A: **A**"));
+    std::fs::remove_dir_all(h).ok();
+}
