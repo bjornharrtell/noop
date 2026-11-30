@@ -1,7 +1,7 @@
 //! Scheduled routines: a `[[routine]]` in `config.toml` becomes a task when its time comes.
 //!
 //! Ported from the TypeScript client's `due` and the routine half of `runRoutines`. The schedule is a small grammar:
-//! `15m`, `hourly`, `daily HH:MM`, `weekdays HH:MM`, `weekly MON HH:MM`. Times are UTC here; a routine fires at the most
+//! `15m`, `hourly`, `daily HH:MM`, `weekdays HH:MM`, `weekly MON HH:MM`. Clock times are this machine's local time; a routine fires at the most
 //! recent slot at or before now, and a machine that was asleep catches up instead of skipping the day.
 
 use std::collections::BTreeMap;
