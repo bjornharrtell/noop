@@ -318,3 +318,31 @@ async fn the_prompt_carries_the_owners_memory_and_the_agents_own() {
 
     for h in [ha, hb] { std::fs::remove_dir_all(h).ok(); }
 }
+
+/// Answers with a long, several-line result.
+struct Long;
+
+impl Agent for Long {
+    fn run<'a>(&'a self, _prompt: &'a str, _cwd: &'a Path) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+        let answer = format!("First line.\n\n{}\n\nLast line.", "x".repeat(400));
+        Box::pin(async move { Ok(answer) })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_whole_result_reaches_the_chat_linked_to_its_task() {
+    let base = server().await;
+    let h = home("full");
+    let a = Ctx::new(&base, "k", &h);
+    task(&a, "T-0031", "summarise", "normal");
+    noop_agent::commit(&a, "plan").await.unwrap();
+
+    work::work_once(&a, "host-a", &Long).await.unwrap().expect("a task ran");
+    let (_, feed) = a.call("GET", "/api/feed?since=", None).await.unwrap();
+    let ev = feed["events"].as_array().unwrap().iter().find(|e| e["ref"] == "T-0031").expect("an event linked to the task");
+    let text = ev["text"].as_str().unwrap();
+    assert!(text.starts_with("summarise\nFirst line."), "{text}");
+    assert!(text.contains(&"x".repeat(400)) && text.ends_with("Last line."), "not cut: {text}");
+
+    std::fs::remove_dir_all(h).ok();
+}

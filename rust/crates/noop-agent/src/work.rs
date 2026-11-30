@@ -253,10 +253,10 @@ pub async fn work_once(ctx: &Ctx, host: &str, agent: &dyn Agent) -> Result<Optio
                     meta.get("agent").map(String::as_str).unwrap_or(""),
                     &format!("{}\n\n## Failure\n{e}\n", doc.body.trim()),
                 )?;
-                event_kind(ctx, host, "decision", &format!("{id}: {question} ({})", card.id)).await?;
+                event_ref(ctx, host, "decision", &format!("{id}: {question} ({})", card.id), Some(&id)).await?;
             }
             crate::commit(ctx, &msg).await?;
-            event(ctx, host, &msg).await?;
+            event_ref(ctx, host, "result", &msg, Some(&id)).await?;
             return Err(e);
         }
     };
@@ -308,7 +308,13 @@ pub async fn work_once(ctx: &Ctx, host: &str, agent: &dyn Agent) -> Result<Optio
     // the journal line goes into the same commit, so it reaches the other machines
     journal(ctx, host, &format!("done {id}: {}", first_line(&result)));
     crate::commit(ctx, &format!("[{host}] done {id}")).await?;
-    event(ctx, host, &format!("{id}: {}", first_line(&result))).await?;
+    // the whole result, linked to its task, as upstream posts it: the journal line above is only its first line
+    let text = if doc.meta.get("source").map(String::as_str) == Some("owner@chat") {
+        result.trim().to_string()
+    } else {
+        format!("{}\n{}", doc.meta.get("title").map(String::as_str).unwrap_or(&id), result.trim())
+    };
+    event_ref(ctx, host, "result", &clip(&text, RESULT_MAX), Some(&id)).await?;
     Ok(Some(Done { id, result }))
 }
 
@@ -323,19 +329,34 @@ pub fn journal(ctx: &Ctx, host: &str, line: &str) {
     std::fs::write(&path, text).ok();
 }
 
-/// A feed event, so the owner sees the result without asking.
-async fn event(ctx: &Ctx, host: &str, text: &str) -> Result<(), String> {
-    event_kind(ctx, host, "result", text).await
-}
+/// The most of a result the chat carries; the task file keeps all of it.
+const RESULT_MAX: usize = 8000;
 
 /// A feed event of a given kind (`result`, `decision`, `notice`).
 pub async fn event_kind(ctx: &Ctx, host: &str, kind: &str, text: &str) -> Result<(), String> {
-    let body = serde_json::json!({ "from": host, "kind": kind, "text": text });
+    event_ref(ctx, host, kind, text, None).await
+}
+
+/// A feed event, linked to a task when `task` is given, so it shows in that task's conversation.
+pub async fn event_ref(ctx: &Ctx, host: &str, kind: &str, text: &str, task: Option<&str>) -> Result<(), String> {
+    let mut body = serde_json::json!({ "from": host, "kind": kind, "text": text });
+    if let Some(t) = task {
+        body["ref"] = t.into();
+    }
     let (code, _) = ctx.call("POST", "/api/events", Some(body)).await?;
     if code == 200 {
         Ok(())
     } else {
         Err(format!("event: server answered {code}"))
+    }
+}
+
+/// `s` cut to `max` characters, saying so.
+fn clip(s: &str, max: usize) -> String {
+    if s.chars().count() > max {
+        s.chars().take(max).collect::<String>() + "\n\n… (cut; the full result is in tasks/done/ on the machines)"
+    } else {
+        s.to_string()
     }
 }
 
