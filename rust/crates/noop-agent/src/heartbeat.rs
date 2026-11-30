@@ -149,9 +149,79 @@ pub fn status(ctx: &Ctx, host: &str, busy: usize) -> serde_json::Value {
     })
 }
 
+/// The keys of config.toml the app reads and sets from its settings page (upstream server.ts SETTABLE).
+const SETTABLE: [&str; 12] =
+    ["clis", "autonomy", "routines", "host", "idle", "judge", "resources", "notify_prefs", "commands", "media_days", "mcp_servers", "fleet"];
+
+/// An agent's title and one-line description from the `# Title — about` heading of its profile.md.
+fn agent_role(ctx: &Ctx, id: &str) -> (Option<String>, Option<String>) {
+    let text = std::fs::read_to_string(ctx.mirror().join("agents").join(id).join("profile.md")).unwrap_or_default();
+    let Some(head) = text.lines().find_map(|l| l.strip_prefix("# ")) else { return (None, None) };
+    let (title, about) = match head.split_once(" — ").or_else(|| head.split_once(" - ")) {
+        Some((t, a)) => (t.trim(), Some(a.trim().to_string())),
+        None => (head.trim(), None),
+    };
+    (Some(title.to_string()).filter(|t| !t.is_empty()), about.filter(|a| !a.is_empty()))
+}
+
+/// What the app's settings page shows (GET /api/settings), in upstream's shape: `current` holds the settable parts of
+/// config.toml, `effective` the agents, autonomy and every routine (the built-ins too) as they apply now. The server
+/// only relays it; without it the page had no `effective.agents` and stayed on "Loading…".
+pub fn settings_view(ctx: &Ctx) -> serde_json::Value {
+    let doc: toml::Value = std::fs::read_to_string(ctx.mirror().join("config.toml"))
+        .ok()
+        .and_then(|t| t.parse().ok())
+        .unwrap_or_else(|| toml::Value::Table(Default::default()));
+    let mut current = serde_json::Map::new();
+    for k in SETTABLE {
+        if let Some(v) = doc.get(k).and_then(|v| serde_json::to_value(v).ok()) {
+            current.insert(k.to_string(), v);
+        }
+    }
+    let level = doc.get("autonomy").and_then(|a| a.get("level")).and_then(|v| v.as_str()).unwrap_or("onboarding").to_string();
+    let mut ids: Vec<String> = std::fs::read_dir(ctx.mirror().join("agents"))
+        .map(|rd| rd.flatten().filter(|e| e.path().is_dir()).filter_map(|e| e.file_name().to_str().map(String::from)).collect())
+        .unwrap_or_default();
+    ids.sort();
+    let agents: Vec<_> = ids
+        .iter()
+        .map(|id| {
+            let (title, about) = agent_role(ctx, id);
+            let autonomy = doc
+                .get("autonomy")
+                .and_then(|a| a.get("agents"))
+                .and_then(|a| a.get(id))
+                .and_then(|v| v.as_str())
+                .unwrap_or(&level)
+                .to_string();
+            json!({ "id": id, "title": title, "about": about, "clis": ["copilot"], "autonomy": autonomy })
+        })
+        .collect();
+    let routines: Vec<_> = crate::routines::read_routines(ctx)
+        .into_iter()
+        .filter(|r| !r.name.is_empty())
+        .map(|r| {
+            json!({
+                "name": r.name,
+                "desc": r.title,
+                "every": r.every,
+                "agent": if r.agent.is_empty() { "lead".to_string() } else { r.agent },
+                "enabled": r.enabled,
+            })
+        })
+        .collect();
+    let max_parallel = doc.get("host").and_then(|h| h.get("max_parallel")).and_then(|v| v.as_integer());
+    json!({
+        "current": current,
+        "effective": { "agents": agents, "autonomy": level, "routines": routines, "max_parallel": max_parallel },
+        // this agent runs GitHub Copilot only
+        "options": { "clis": [["copilot"]], "autonomy": ["onboarding", "assisted", "autonomous"] },
+    })
+}
+
 /// Send it. Errors are returned so the caller can journal them; the loop keeps going either way.
 pub async fn push(ctx: &Ctx, host: &str, busy: usize) -> Result<(), String> {
-    let body = json!({ "status": status(ctx, host, busy) });
+    let body = json!({ "status": status(ctx, host, busy), "settings": settings_view(ctx) });
     let (code, _) = ctx.call("PUT", "/api/host/state", Some(body)).await?;
     if code == 200 {
         Ok(())
@@ -172,6 +242,44 @@ pub fn busy_count(ctx: &Ctx, host: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_settings_view_has_what_the_app_reads() {
+        let d = std::env::temp_dir().join(format!("noop-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let c = Ctx::new("http://x", "k", &d);
+        let m = c.mirror();
+        std::fs::create_dir_all(m.join("agents/lead")).unwrap();
+        std::fs::create_dir_all(m.join("agents/reporter")).unwrap();
+        std::fs::write(m.join("agents/lead/profile.md"), "# Lead — runs the fleet\n\nbody\n").unwrap();
+        std::fs::write(
+            m.join("config.toml"),
+            "[agent]\nmodel = \"x\"\n\n[autonomy]\nlevel = \"assisted\"\n\n[[routine]]\nname = \"daily-digest\"\nevery = \"daily 08:00\"\nagent = \"reporter\"\ntitle = \"Daily digest\"\n\n[routines.daily-digest]\nevery = \"weekdays 07:30\"\n\n[routines.security-check]\nenabled = false\n",
+        )
+        .unwrap();
+        let v = settings_view(&c);
+        // the page maps over these: missing arrays left it on "Loading…"
+        let agents = v["effective"]["agents"].as_array().unwrap();
+        assert_eq!(agents.len(), 2);
+        assert_eq!(agents[0]["id"], "lead");
+        assert_eq!(agents[0]["title"], "Lead");
+        assert_eq!(agents[0]["about"], "runs the fleet");
+        assert_eq!(agents[0]["autonomy"], "assisted");
+        assert_eq!(agents[1]["title"], serde_json::Value::Null);
+        let routines = v["effective"]["routines"].as_array().unwrap();
+        let by = |n: &str| routines.iter().find(|r| r["name"] == n).cloned().unwrap();
+        assert_eq!(by("daily-digest")["every"], "weekdays 07:30", "the app's tweak applies");
+        assert_eq!(by("daily-digest")["agent"], "reporter");
+        assert_eq!(by("security-check")["enabled"], false, "a built-in turned off");
+        assert_eq!(by("usage-report")["enabled"], true);
+        assert_eq!(v["effective"]["autonomy"], "assisted");
+        assert!(v["effective"]["max_parallel"].is_null());
+        assert_eq!(v["current"]["routines"]["security-check"]["enabled"], false);
+        assert!(v["current"].get("agent").is_none(), "only settable keys");
+        assert!(v["current"].get("routine").is_none());
+        assert_eq!(v["options"]["clis"], serde_json::json!([["copilot"]]));
+        std::fs::remove_dir_all(&d).ok();
+    }
 
     #[test]
     fn channels_revision_follows_the_channel_files() {

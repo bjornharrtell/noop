@@ -58,14 +58,20 @@ pub fn builtin_routines() -> Vec<Routine> {
 pub fn read_routines(ctx: &Ctx) -> Vec<Routine> {
     let doc = std::fs::read_to_string(ctx.mirror().join("config.toml")).ok().and_then(|t| t.parse::<toml::Value>().ok());
     let mut out = doc.as_ref().map(configured).unwrap_or_default();
-    for mut b in builtin_routines() {
-        if out.iter().any(|r| r.name == b.name) {
-            continue;
+    for b in builtin_routines() {
+        if !out.iter().any(|r| r.name == b.name) {
+            out.push(b);
         }
-        if let Some(on) = doc.as_ref().and_then(|d| d.get("routines")?.get(&b.name)?.get("enabled")?.as_bool()) {
-            b.enabled = on;
+    }
+    // the app's tweaks, `[routines.<name>]` with `enabled` and `every`, apply to every routine (upstream core.ts)
+    for r in &mut out {
+        let Some(t) = doc.as_ref().and_then(|d| d.get("routines")?.get(&r.name)) else { continue };
+        if let Some(on) = t.get("enabled").and_then(|v| v.as_bool()) {
+            r.enabled = on;
         }
-        out.push(b);
+        if let Some(every) = t.get("every").and_then(|v| v.as_str()).filter(|e| !e.trim().is_empty()) {
+            r.every = every.to_string();
+        }
     }
     out
 }
