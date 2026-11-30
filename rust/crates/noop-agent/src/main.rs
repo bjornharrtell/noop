@@ -250,6 +250,7 @@ async fn watch_forever(c: &noop_agent::Ctx, agent: &dyn noop_agent::work::Agent,
 #[cfg(feature = "copilot")]
 async fn work_forever(c: &noop_agent::Ctx, agent: &dyn noop_agent::work::Agent, host: &str, once: bool) {
     let mut last_beat = 0i64;
+    let mut last_supervise = 0i64;
     loop {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -284,6 +285,26 @@ async fn work_forever(c: &noop_agent::Ctx, agent: &dyn noop_agent::work::Agent, 
                 }
             }
             Err(e) => eprintln!("supervisor: {e}"),
+        }
+        // the stall supervisor runs on the primary only, every `supervisor.every_minutes`: one status request and,
+        // when it changed something, one commit
+        if noop_agent::heartbeat::is_primary(c, host)
+            && now - last_supervise >= noop_agent::supervisor::every_minutes(c) * 60_000
+        {
+            last_supervise = now;
+            let fleet = noop_agent::supervisor::Fleet {
+                online: noop_agent::supervisor::online_hosts(c).await,
+                retired: noop_agent::supervisor::retired_hosts(c),
+            };
+            let pulled = noop_agent::pull(c).await;
+            match pulled.and_then(|_| noop_agent::supervisor::supervise(c, host, now, &fleet)) {
+                Ok(n) if n.any() => {
+                    let _ = noop_agent::commit(c, "supervisor").await;
+                    println!("supervisor: released {}, resumed {}, requeued {}, cards {}", n.released, n.resumed, n.requeued, n.cards);
+                }
+                Ok(_) => {}
+                Err(e) => eprintln!("supervisor: {e}"),
+            }
         }
         match noop_agent::work::work_once(c, host, agent).await {
             Ok(Some(d)) => println!("{}: {}", d.id, d.result.lines().next().unwrap_or("").trim()),

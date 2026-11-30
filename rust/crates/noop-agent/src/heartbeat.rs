@@ -64,7 +64,7 @@ fn load_ratio() -> f64 {
 }
 
 /// `[fleet] primary` names the primary machine; with none named, this machine is it (only the primary serves the API).
-fn is_primary(ctx: &Ctx, host: &str) -> bool {
+pub fn is_primary(ctx: &Ctx, host: &str) -> bool {
     match crate::routines::primary_host(ctx) {
         Some(p) => p == host,
         None => true,

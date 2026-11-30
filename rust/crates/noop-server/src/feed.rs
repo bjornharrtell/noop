@@ -75,7 +75,48 @@ pub fn status_view(app: &App, c: &Connection) -> Value {
         _ => Map::new(),
     };
     s.insert("hub".into(), json!({ "online": host_online(app, c), "seen": kv_get(c, "host_seen") }));
+    let hosts = hosts_view(app, c);
+    if !hosts.is_empty() {
+        s.insert("hosts".into(), Value::Array(hosts));
+    }
     Value::Object(s)
+}
+
+/// Every machine reports only itself, so the status it sends would replace the other machines' entries. Each entry is
+/// kept under its host name with the time it arrived (`seen`, ms); one key, rewritten in place on each report.
+fn remember_hosts(app: &App, c: &Connection, status: &Value) -> rusqlite::Result<()> {
+    let Some(sent) = status.get("hosts").and_then(Value::as_array) else { return Ok(()) };
+    let mut all = match kv_get(c, "hosts") {
+        Some(Value::Object(m)) => m,
+        _ => Map::new(),
+    };
+    for h in sent {
+        let Some(name) = h.get("host").and_then(Value::as_str) else { continue };
+        let mut entry = h.clone();
+        if let Some(o) = entry.as_object_mut() {
+            o.insert("seen".into(), json!(app.now()));
+        }
+        all.insert(name.to_string(), entry);
+    }
+    // a machine that has not reported for a week is gone, not offline
+    let now = app.now();
+    all.retain(|_, v| v.get("seen").and_then(Value::as_i64).is_some_and(|s| now - s < 7 * 86_400_000));
+    kv_set(c, "hosts", &Value::Object(all))
+}
+
+/// The machines, each online while its own reports keep arriving.
+pub fn hosts_view(app: &App, c: &Connection) -> Vec<Value> {
+    let Some(Value::Object(all)) = kv_get(c, "hosts") else { return Vec::new() };
+    let now = app.now();
+    all.into_iter()
+        .map(|(_, mut v)| {
+            let online = v.get("seen").and_then(Value::as_i64).is_some_and(|s| now - s < STALE_MS);
+            if let Some(o) = v.as_object_mut() {
+                o.insert("online".into(), json!(online));
+            }
+            v
+        })
+        .collect()
 }
 
 /// Owner→fleet inbox. A waiting long-poll (and, once ported, the primary's socket) is woken at once.
@@ -340,6 +381,7 @@ pub fn routes(app: &Arc<App>, c: &Connection, req: &Req, w: &Who) -> rusqlite::R
         (Method::PUT, "/api/host/state") => {
             let b = req.json().unwrap_or(Value::Null);
             if let Some(status) = b.get("status").filter(|s| !is_falsy(s)) {
+                remember_hosts(app, c, status)?;
                 kv_set(c, "status", status)?;
                 // TODO(rust-port): MCP resources/updated noop://status
             }

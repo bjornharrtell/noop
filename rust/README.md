@@ -56,8 +56,14 @@ server revision and each file's version. An edit this machine has not pushed yet
 is recorded, the local bytes stay, and the next `commit` sends them on top of it. A rejected commit (another machine
 wrote first) is retried the same way, so task claiming cannot silently overwrite a claim.
 
-Still to port from the TypeScript client: the model-driven parts — the supervisor's verdicts, escalation cards and
-decisions, and the learning, usage-report and proposal routines. Their prompts are written for claude/codex and have to
+The primary machine also runs the stall supervisor every `supervisor.every_minutes` (default 30): claims held by a
+machine that stopped reporting or is listed in `supervisor.retired_hosts` go back to the inbox, a blocked task whose
+decision card was answered is resumed, a task blocked on nothing is requeued once and gets a card the second time, and
+stalls are grouped into one card per cause. The server keeps each machine's own report with the time it arrived, so
+every machine is listed and marked online independently.
+
+Still to port from the TypeScript client: per-task workspaces, torn-write protection, the richer chat actions (reopen,
+follow-up, duplicates), disk and load control, and the model-driven learning and proposal routines, whose prompts have to
 be rewritten for Copilot first.
 
 ### Where this port came from
@@ -177,7 +183,3 @@ Every table is copied (and replaced) page by page: files and their history, the 
 browsers stay signed in), secrets, MCP sign-ins, push subscriptions, media. Run it again right before switching to
 pick up the latest changes. Use the Worker's HUB_TOKEN on the new server too: secrets are sealed with it.
 
-## Machine program
-
-Not started. Planned after the server runs a real fleet: `noop-core` gains sync, tasks and tools; a `noop` binary
-replaces `src/`.

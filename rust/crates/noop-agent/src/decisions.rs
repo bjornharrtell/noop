@@ -95,24 +95,27 @@ pub fn open_card(
     body: &str,
 ) -> Result<Card, String> {
     let task_id = task.get("id").cloned().unwrap_or_default();
-    if let Some(mut existing) = open(ctx).into_iter().find(|c| c.task == task_id) {
+    let card = if let Some(mut existing) = open(ctx).into_iter().find(|c| c.task == task_id) {
         existing.question = question.to_string();
         existing.options = if options.is_empty() { "A: approve\nB: reject".into() } else { options.join("\n") };
         existing.body = body.to_string();
         write_card(ctx, &existing)?;
-        return Ok(existing);
-    }
-    let card = Card {
-        id: next_id(ctx),
-        task: task_id.clone(),
-        question: question.to_string(),
-        options: if options.is_empty() { "A: approve\nB: reject".into() } else { options.join("\n") },
-        agent: agent.to_string(),
-        meta: BTreeMap::new(),
-        body: body.to_string(),
+        existing
+    } else {
+        let card = Card {
+            id: next_id(ctx),
+            task: task_id.clone(),
+            question: question.to_string(),
+            options: if options.is_empty() { "A: approve\nB: reject".into() } else { options.join("\n") },
+            agent: agent.to_string(),
+            meta: BTreeMap::new(),
+            body: body.to_string(),
+        };
+        write_card(ctx, &card)?;
+        card
     };
-    write_card(ctx, &card)?;
-    // the task waits for the answer instead of being retried in a loop
+    // the task waits for the answer instead of being retried in a loop; a refreshed card blocks it too, or the task
+    // would keep running and refreshing its card
     let from = ctx.mirror().join(format!("tasks/inbox/{task_id}.md"));
     if from.is_file() {
         let mut meta = task.clone();
@@ -152,21 +155,35 @@ pub fn answer(ctx: &Ctx, id: &str, answer: &str, by: &str, note: &str) -> Result
     write_doc(&dir(ctx, "closed").join(format!("{id}.md")), &meta, &body)?;
     std::fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
 
-    let task = doc.meta.get("task").cloned().unwrap_or_default();
-    let blocked = ctx.mirror().join(format!("tasks/blocked/{task}.md"));
-    if blocked.is_file() {
-        let tdoc = read_doc(&blocked)?;
-        let mut tmeta = tdoc.meta.clone();
-        tmeta.remove("blocked_on");
-        tmeta.insert("resumes".into(), id.to_string());
-        let tbody = format!(
-            "{}\n\n## Decision {id} ({by})\nQ: {}\nA: **{answer}**\nContinue the task accordingly.\n",
-            tdoc.body.trim_end(),
-            doc.meta.get("question").cloned().unwrap_or_default()
-        );
-        write_doc(&ctx.mirror().join(format!("tasks/inbox/{task}.md")), &tmeta, &tbody)?;
-        std::fs::remove_file(&blocked).map_err(|e| format!("{}: {e}", blocked.display()))?;
+    // a supervisor card covers several tasks (`tasks`); every other card has one (`task`)
+    let question = doc.meta.get("question").cloned().unwrap_or_default();
+    for task in card_tasks(&doc.meta) {
+        resume(ctx, &task, id, &question, answer, by)?;
     }
+    Ok(true)
+}
+
+/// The tasks a card holds: `tasks` (comma-separated) when present, else `task`.
+pub fn card_tasks(meta: &BTreeMap<String, String>) -> Vec<String> {
+    let list = meta.get("tasks").filter(|s| !s.trim().is_empty()).or_else(|| meta.get("task")).cloned().unwrap_or_default();
+    list.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
+}
+
+/// Put a task blocked on card `id` back in the inbox with the card's answer. False when it is not blocked.
+pub fn resume(ctx: &Ctx, task: &str, id: &str, question: &str, answer: &str, by: &str) -> Result<bool, String> {
+    let blocked = ctx.mirror().join(format!("tasks/blocked/{task}.md"));
+    if !blocked.is_file() {
+        return Ok(false);
+    }
+    let tdoc = read_doc(&blocked)?;
+    let mut tmeta = tdoc.meta.clone();
+    tmeta.remove("blocked_on");
+    tmeta.remove("decision");
+    tmeta.remove("status");
+    tmeta.insert("resumes".into(), id.to_string());
+    let tbody = format!("{}\n\n## Decision {id} ({by})\nQ: {question}\nA: **{answer}**\nContinue the task accordingly.\n", tdoc.body.trim_end());
+    write_doc(&ctx.mirror().join(format!("tasks/inbox/{task}.md")), &tmeta, &tbody)?;
+    std::fs::remove_file(&blocked).map_err(|e| format!("{}: {e}", blocked.display()))?;
     Ok(true)
 }
 

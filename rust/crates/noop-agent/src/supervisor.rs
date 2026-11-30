@@ -1,7 +1,7 @@
-//! Keeping the queue honest: a task claimed by a machine that never finished it goes back to the inbox.
-//!
-//! Ported from the reaping half of the TypeScript supervisor. The verdict, escalation and decision machinery is not
-//! here: it judges runs with a model, and Noop's judgement prompts have to be rewritten for Copilot first.
+//! Keeping the queue honest. `reap` returns claims that were never finished to the inbox; `supervise` is the stall
+//! supervisor ported from the TypeScript `supervisor.ts`: on the primary it moves work off offline or retired machines,
+//! resumes blocked tasks whose decision was answered, requeues tasks blocked on nothing (a card the second time), and
+//! raises one decision card per root cause. Model verdicts on finished runs stay in `decisions::judge`.
 
 use std::collections::BTreeMap;
 
@@ -80,6 +80,253 @@ pub fn reap(ctx: &Ctx, host: &str, now_ms: i64) -> Result<(usize, usize), String
     Ok((released, dropped))
 }
 
+// ------------------------------------------------------------------ stall supervisor (src/supervisor.ts)
+//
+// Like a team lead chasing progress: every `supervisor.every_minutes` (30) the primary looks at claimed and blocked
+// tasks, keeps them going where it can (a claim held by a retired or offline machine goes back to the inbox, a task
+// whose card was answered but never resumed continues with that answer, a task blocked on nothing is requeued once),
+// and only then raises ONE decision card per root cause for what is still stuck. A task a supervisor card already
+// covered is never asked about again. Gates are never touched.
+//
+// Not ported, because the Rust task model has no such state: `waiting/` tasks with wait checks and wakes, host and
+// platform pinning, delegated parents, next-step menus, and waking tasks on merged pull requests.
+
+/// A claim held by a machine that stopped reporting is released after this long, well before `reap_after_minutes`.
+const OFFLINE_GRACE_MS: i64 = 10 * 60_000;
+
+/// What the supervisor knows about the machines.
+#[derive(Debug, Default, Clone)]
+pub struct Fleet {
+    /// Machines reporting right now; `None` when the server could not say, so no claim is judged offline.
+    pub online: Option<Vec<String>>,
+    /// `fleet.retired_hosts` / `supervisor.retired_hosts`: machines that will not come back.
+    pub retired: Vec<String>,
+}
+
+/// What one pass did.
+#[derive(Debug, Default, PartialEq, Eq, Clone, Copy)]
+pub struct Counts {
+    pub released: usize,
+    pub resumed: usize,
+    pub requeued: usize,
+    pub cards: usize,
+}
+
+impl Counts {
+    pub fn any(&self) -> bool {
+        self.released + self.resumed + self.requeued + self.cards > 0
+    }
+}
+
+fn config(ctx: &Ctx) -> Option<toml::Value> {
+    std::fs::read_to_string(ctx.mirror().join("config.toml")).ok()?.parse::<toml::Value>().ok()
+}
+
+/// `supervisor.every_minutes`, default 30 as upstream runs it.
+pub fn every_minutes(ctx: &Ctx) -> i64 {
+    config(ctx)
+        .and_then(|d| d.get("supervisor")?.get("every_minutes")?.as_integer())
+        .unwrap_or(30)
+        .max(1)
+}
+
+/// Retired machines from `supervisor.retired_hosts`, else `fleet.retired_hosts`.
+pub fn retired_hosts(ctx: &Ctx) -> Vec<String> {
+    let Some(d) = config(ctx) else { return Vec::new() };
+    let list = d
+        .get("supervisor")
+        .and_then(|s| s.get("retired_hosts"))
+        .or_else(|| d.get("fleet").and_then(|f| f.get("retired_hosts")))
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default();
+    list.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()
+}
+
+/// The machines the server has heard from recently. One request per supervisor pass.
+pub async fn online_hosts(ctx: &Ctx) -> Option<Vec<String>> {
+    let (code, v) = ctx.call("GET", "/api/status", None).await.ok()?;
+    if code != 200 {
+        return None;
+    }
+    let hosts = v.get("hosts")?.as_array()?;
+    if hosts.is_empty() {
+        return None;
+    }
+    Some(
+        hosts
+            .iter()
+            .filter(|h| h.get("online").and_then(|o| o.as_bool()) == Some(true))
+            .filter_map(|h| h.get("host")?.as_str().map(str::to_string))
+            .collect(),
+    )
+}
+
+fn tasks_in(ctx: &Ctx, folder: &str) -> Vec<(std::path::PathBuf, crate::work::Doc)> {
+    let Ok(rd) = std::fs::read_dir(ctx.mirror().join("tasks").join(folder)) else { return Vec::new() };
+    let mut out: Vec<_> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("md"))
+        .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("T-")))
+        .filter_map(|p| Some((p.clone(), read_doc(&p).ok()?)))
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+fn task_id(path: &std::path::Path, doc: &crate::work::Doc) -> String {
+    doc.meta
+        .get("id")
+        .cloned()
+        .unwrap_or_else(|| path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default())
+}
+
+/// Move a task back to the inbox with a supervisor note, dropping its claim and block.
+fn back_to_inbox(ctx: &Ctx, path: &std::path::Path, doc: &crate::work::Doc, extra: &[(&str, &str)], note: &str) -> Result<(), String> {
+    let id = task_id(path, doc);
+    let inbox = ctx.mirror().join(format!("tasks/inbox/{id}.md"));
+    if !inbox.is_file() {
+        let mut meta = doc.meta.clone();
+        for k in ["claimed_by", "started", "status", "blocked_on", "decision"] {
+            meta.remove(k);
+        }
+        for (k, v) in extra {
+            meta.insert((*k).into(), (*v).into());
+        }
+        let body = format!("{}\n\n> Supervisor ({}): {note}\n", doc.body.trim_end(), crate::work::chrono_like_now());
+        write_doc(&inbox, &meta, &body)?;
+    }
+    // a queued copy already exists: this one is stale and only goes away (see `reap`)
+    std::fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+#[derive(Debug, Clone)]
+struct Stuck {
+    id: String,
+    title: String,
+    reason: String,
+}
+
+fn cause_label(cause: &str) -> String {
+    match cause {
+        "no-card" => "blocked with no open decision".into(),
+        c => c.into(),
+    }
+}
+
+/// One pass. Pure over the mirror and `fleet`, so it is unit-tested; the caller pulls before and commits after.
+pub fn supervise(ctx: &Ctx, host: &str, now_ms: i64, fleet: &Fleet) -> Result<Counts, String> {
+    let mut n = Counts::default();
+
+    // 1. claims held by a machine that will not finish them
+    for (path, doc) in tasks_in(ctx, "active") {
+        let Some(owner) = doc.meta.get("claimed_by").cloned() else { continue };
+        if owner == host {
+            continue;
+        }
+        let reason = if fleet.retired.contains(&owner) {
+            format!("{owner} is retired")
+        } else {
+            let offline = fleet.online.as_ref().is_some_and(|on| !on.contains(&owner));
+            let started = doc.meta.get("started").and_then(|s| parse_stamp(s)).unwrap_or(now_ms);
+            if !offline || now_ms - started < OFFLINE_GRACE_MS {
+                continue;
+            }
+            format!("{owner} is offline")
+        };
+        let id = task_id(&path, &doc);
+        back_to_inbox(ctx, &path, &doc, &[("resumed", "yes"), ("rerouted", &owner)], &format!("{reason}; released to any machine. Local files on {owner} are not here, redo what is needed."))?;
+        crate::work::journal(ctx, host, &format!("🧭 supervisor: {id} released ({reason})"));
+        n.released += 1;
+    }
+
+    // 2. blocked tasks: on an open card is the owner's; anything else is a stall
+    let mut stuck: Vec<Stuck> = Vec::new();
+    for (path, doc) in tasks_in(ctx, "blocked") {
+        let m = &doc.meta;
+        let id = task_id(&path, &doc);
+        let card = m.get("blocked_on").or_else(|| m.get("decision")).cloned().unwrap_or_default();
+        let open = !card.is_empty() && ctx.mirror().join(format!("decisions/open/{card}.md")).is_file();
+        if open {
+            continue;
+        }
+        let closed = ctx.mirror().join(format!("decisions/closed/{card}.md"));
+        if !card.is_empty() && closed.is_file() && m.get("resumes") != Some(&card) {
+            // answered, but the answer never reached the task (answered on another machine, a lost commit)
+            let c = read_doc(&closed)?;
+            let answer = c.meta.get("answer").cloned().unwrap_or_default();
+            let by = c.meta.get("answered_by").cloned().unwrap_or_else(|| "owner".into());
+            let question = c.meta.get("question").cloned().unwrap_or_default();
+            if crate::decisions::resume(ctx, &id, &card, &question, &answer, &by)? {
+                crate::work::journal(ctx, host, &format!("🧭 supervisor: {id} resumed ({card} was answered but the task did not continue)"));
+                n.resumed += 1;
+            }
+            continue;
+        }
+        let reason = if card.is_empty() { "nothing recorded as being waited on".to_string() } else { format!("its card {card} is gone or already used") };
+        if m.get("supervisor_requeued").is_none() {
+            // once: the agent re-decides; the second time it is a card
+            back_to_inbox(ctx, &path, &doc, &[("supervisor_requeued", "yes"), ("resumed", "yes")], &format!("{reason}. Re-decide: finish what you can, or ask the owner with a concrete question."))?;
+            crate::work::journal(ctx, host, &format!("🧭 supervisor: {id} requeued ({reason})"));
+            n.requeued += 1;
+        } else {
+            stuck.push(Stuck { id, title: m.get("title").cloned().unwrap_or_default(), reason });
+        }
+    }
+
+    // 3. one card per cause, never about a task a supervisor card already covered
+    if !stuck.is_empty() {
+        let cause = "no-card";
+        let asked: std::collections::HashSet<String> = crate::decisions::open(ctx)
+            .into_iter()
+            .chain(crate::decisions::closed(ctx))
+            .filter(|c| c.meta.get("supervisor_cause").map(String::as_str) == Some(cause))
+            .flat_map(|c| crate::decisions::card_tasks(&c.meta))
+            .collect();
+        let fresh: Vec<Stuck> = stuck.into_iter().filter(|s| !asked.contains(&s.id)).collect();
+        if !fresh.is_empty() {
+            let did = crate::decisions::next_id(ctx);
+            let ids: Vec<&str> = fresh.iter().map(|s| s.id.as_str()).collect();
+            let lines: String = fresh.iter().map(|s| format!("- {} {} ({})\n", s.id, s.title, s.reason)).collect();
+            let options = [
+                "A: Let each task's agent decide: finish what it can, record the state of the rest and end — nothing stays parked",
+                "B: Wait one more round, then treat anything unfinished as A — at most a few more hours",
+                "C: Cancel these tasks — no further follow-up",
+            ];
+            let question: String = format!("{}: what to do with {} task(s)?", cause_label(cause), fresh.len()).chars().take(60).collect();
+            let mut meta = BTreeMap::new();
+            meta.insert("id".to_string(), did.clone());
+            meta.insert("task".into(), ids[0].to_string());
+            meta.insert("tasks".into(), ids.join(","));
+            meta.insert("agent".into(), "lead".into());
+            meta.insert("host".into(), host.into());
+            meta.insert("created".into(), crate::work::chrono_like_now());
+            meta.insert("supervisor_cause".into(), cause.into());
+            meta.insert("question".into(), question);
+            meta.insert("recommendation".into(), "A".into());
+            meta.insert("options".into(), options.join(" | "));
+            let body = format!(
+                "## Context\n{}. These tasks are stuck (requeueing them was tried first):\n{lines}Merge, release and external-message gates are not affected by this card.\n\n## Options\n{}\n",
+                cause_label(cause),
+                options.iter().map(|o| format!("- {o}\n")).collect::<String>()
+            );
+            write_doc(&ctx.mirror().join(format!("decisions/open/{did}.md")), &meta, &body)?;
+            for s in &fresh {
+                // parked under the card: answering it resumes every task (`decisions::answer` reads `tasks`)
+                let p = ctx.mirror().join(format!("tasks/blocked/{}.md", s.id));
+                let d = read_doc(&p)?;
+                let mut tm = d.meta.clone();
+                tm.insert("blocked_on".into(), did.clone());
+                tm.insert("status".into(), "needs_decision".into());
+                write_doc(&p, &tm, &d.body)?;
+            }
+            crate::work::journal(ctx, host, &format!("🧭 supervisor: {} → {did} ({})", cause_label(cause), ids.join(", ")));
+            n.cards += 1;
+        }
+    }
+    Ok(n)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,6 +393,97 @@ mod tests {
         let doc = read_doc(&ctx.mirror().join("tasks/inbox/T-0001.md")).unwrap();
         assert!(!doc.meta.contains_key("claimed_by"), "the claim is dropped: {:?}", doc.meta);
 
+        std::fs::remove_dir_all(h).ok();
+    }
+
+    fn put(ctx: &Ctx, rel: &str, pairs: &[(&str, &str)]) {
+        let meta: BTreeMap<String, String> = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        write_doc(&ctx.mirror().join(rel), &meta, "work").unwrap();
+    }
+
+    fn fleet(online: &[&str], retired: &[&str]) -> Fleet {
+        Fleet { online: Some(online.iter().map(|s| s.to_string()).collect()), retired: retired.iter().map(|s| s.to_string()).collect() }
+    }
+
+    #[test]
+    fn claims_of_retired_and_offline_machines_are_released() {
+        let h = home("c");
+        let ctx = Ctx::new("http://x", "k", &h);
+        let now = parse_stamp("2026-11-26T12:00:00Z").unwrap();
+        put(&ctx, "tasks/active/T-0001.md", &[("id", "T-0001"), ("claimed_by", "old"), ("started", "2026-11-26T11:59:00Z")]);
+        put(&ctx, "tasks/active/T-0002.md", &[("id", "T-0002"), ("claimed_by", "laptop"), ("started", "2026-11-26T11:30:00Z")]);
+        put(&ctx, "tasks/active/T-0003.md", &[("id", "T-0003"), ("claimed_by", "laptop"), ("started", "2026-11-26T11:55:00Z")]);
+        put(&ctx, "tasks/active/T-0004.md", &[("id", "T-0004"), ("claimed_by", "vps"), ("started", "2026-11-26T09:00:00Z")]);
+
+        let n = supervise(&ctx, "vps", now, &fleet(&["vps"], &["old"])).unwrap();
+        assert_eq!(n.released, 2, "retired at once, offline after the grace period");
+        let t1 = read_doc(&ctx.mirror().join("tasks/inbox/T-0001.md")).unwrap();
+        assert_eq!(t1.meta.get("rerouted").map(String::as_str), Some("old"));
+        assert!(!t1.meta.contains_key("claimed_by"));
+        assert!(ctx.mirror().join("tasks/inbox/T-0002.md").is_file());
+        assert!(ctx.mirror().join("tasks/active/T-0003.md").is_file(), "a fresh claim gets the grace period");
+        assert!(ctx.mirror().join("tasks/active/T-0004.md").is_file(), "its own claims are the reaper's business");
+
+        // the server could not say who is online: nothing is judged offline
+        let n = supervise(&ctx, "vps", now + 3_600_000, &Fleet { online: None, retired: vec![] }).unwrap();
+        assert_eq!(n.released, 0);
+        std::fs::remove_dir_all(h).ok();
+    }
+
+    #[test]
+    fn an_answer_that_never_arrived_resumes_the_task() {
+        let h = home("d");
+        let ctx = Ctx::new("http://x", "k", &h);
+        put(&ctx, "tasks/blocked/T-0005.md", &[("id", "T-0005"), ("blocked_on", "D-0002")]);
+        put(&ctx, "tasks/blocked/T-0006.md", &[("id", "T-0006"), ("blocked_on", "D-0003")]);
+        put(&ctx, "decisions/closed/D-0002.md", &[("id", "D-0002"), ("question", "ship it?"), ("answer", "A"), ("answered_by", "owner")]);
+        put(&ctx, "decisions/open/D-0003.md", &[("id", "D-0003"), ("task", "T-0006")]);
+
+        let n = supervise(&ctx, "vps", 0, &Fleet::default()).unwrap();
+        assert_eq!((n.resumed, n.requeued, n.cards), (1, 0, 0));
+        let t = read_doc(&ctx.mirror().join("tasks/inbox/T-0005.md")).unwrap();
+        assert_eq!(t.meta.get("resumes").map(String::as_str), Some("D-0002"));
+        assert!(t.body.contains("A: **A**"), "{}", t.body);
+        assert!(ctx.mirror().join("tasks/blocked/T-0006.md").is_file(), "an open card is the owner's");
+        std::fs::remove_dir_all(h).ok();
+    }
+
+    #[test]
+    fn blocked_on_nothing_is_requeued_once_then_one_card_once() {
+        let h = home("e");
+        let ctx = Ctx::new("http://x", "k", &h);
+        put(&ctx, "tasks/blocked/T-0007.md", &[("id", "T-0007"), ("title", "first")]);
+        put(&ctx, "tasks/blocked/T-0008.md", &[("id", "T-0008"), ("title", "second"), ("blocked_on", "D-0099")]);
+
+        let n = supervise(&ctx, "vps", 0, &Fleet::default()).unwrap();
+        assert_eq!(n.requeued, 2);
+        // both runs end blocked on nothing again
+        for id in ["T-0007", "T-0008"] {
+            let p = ctx.mirror().join(format!("tasks/inbox/{id}.md"));
+            let d = read_doc(&p).unwrap();
+            assert_eq!(d.meta.get("supervisor_requeued").map(String::as_str), Some("yes"));
+            write_doc(&ctx.mirror().join(format!("tasks/blocked/{id}.md")), &d.meta, &d.body).unwrap();
+            std::fs::remove_file(p).unwrap();
+        }
+
+        let n = supervise(&ctx, "vps", 0, &Fleet::default()).unwrap();
+        assert_eq!((n.requeued, n.cards), (0, 1), "one card for the cause, not one per task");
+        let card = read_doc(&ctx.mirror().join("decisions/open/D-0001.md")).unwrap();
+        assert_eq!(card.meta.get("tasks").map(String::as_str), Some("T-0007,T-0008"));
+        assert_eq!(card.meta.get("supervisor_cause").map(String::as_str), Some("no-card"));
+        let t = read_doc(&ctx.mirror().join("tasks/blocked/T-0007.md")).unwrap();
+        assert_eq!(t.meta.get("blocked_on").map(String::as_str), Some("D-0001"));
+
+        // answering resumes both; when they block on nothing again nobody is asked a second time
+        assert!(crate::decisions::answer(&ctx, "D-0001", "A", "owner", "").unwrap());
+        for id in ["T-0007", "T-0008"] {
+            let p = ctx.mirror().join(format!("tasks/inbox/{id}.md"));
+            let d = read_doc(&p).unwrap();
+            write_doc(&ctx.mirror().join(format!("tasks/blocked/{id}.md")), &d.meta, &d.body).unwrap();
+            std::fs::remove_file(p).unwrap();
+        }
+        let n = supervise(&ctx, "vps", 0, &Fleet::default()).unwrap();
+        assert!(!n.any(), "{n:?}");
         std::fs::remove_dir_all(h).ok();
     }
 }

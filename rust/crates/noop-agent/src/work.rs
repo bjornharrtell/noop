@@ -209,7 +209,7 @@ pub async fn work_once(ctx: &Ctx, host: &str, agent: &dyn Agent) -> Result<Optio
 }
 
 /// Add a line to today's journal, the fleet's running record.
-fn journal(ctx: &Ctx, host: &str, line: &str) {
+pub fn journal(ctx: &Ctx, host: &str, line: &str) {
     let path = ctx.mirror().join("journal").join(format!("{}.md", today()));
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).ok();
@@ -225,7 +225,7 @@ async fn event(ctx: &Ctx, host: &str, text: &str) -> Result<(), String> {
 }
 
 /// A feed event of a given kind (`result`, `decision`, `notice`).
-async fn event_kind(ctx: &Ctx, host: &str, kind: &str, text: &str) -> Result<(), String> {
+pub async fn event_kind(ctx: &Ctx, host: &str, kind: &str, text: &str) -> Result<(), String> {
     let body = serde_json::json!({ "from": host, "kind": kind, "text": text });
     let (code, _) = ctx.call("POST", "/api/events", Some(body)).await?;
     if code == 200 {
@@ -264,7 +264,7 @@ fn stamp(fmt: &str) -> String {
     }
 }
 
-fn chrono_like_now() -> String {
+pub fn chrono_like_now() -> String {
     format!("{}T{}:00Z", stamp("date"), stamp("time"))
 }
 
