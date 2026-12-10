@@ -246,6 +246,19 @@ Skipped for now (owner's decision, 2026-11-25): the MCP server for Claude / Chat
 Not ported on purpose: Cloudflare free-plan metering and shedding (`FREE`, `TARGET`, `LEAN`, `SHED`),
 `HUB_MOVED_TO`, Cloudflare Email Routing, `/api/updates/direct/*` (native app updates; there are no native apps).
 
+## Upstream review through `331f742`
+
+Merged upstream up to `331f742` and ported:
+- No push to `main` or `master` (458175a), the chosen option quoted on resume (2f347b5), model 5xx outages retried
+  later (a8b854c), one stall card per cause (a6598fe, cba4c57), vanished proposal picks recorded (d8a784c), a warning
+  for secrets in the shared `config.toml` (8592f33), the disk alert debounce kept across restarts (4e8f129), agent
+  memory measured in characters (aba8c0e).
+- Task rename from the app (16cc94f; not from chat).
+- The verification, review and experiment policies in `noop seed` (3cdf494).
+
+Not ported: Insights, capability tags, merging or pushing in listed repos, PR status in chat, showing a saved secret,
+Slack, and the AI-account features. The merged web app has controls for some of these that this server does not answer.
+
 ## Moving from Cloudflare
 
 Stop nothing yet; the Worker keeps serving while you copy.

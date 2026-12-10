@@ -12,14 +12,19 @@ pub const TEMPLATES: &[(&str, &str)] = &[
     ("agents/lead/profile.md", include_str!("../templates/agents/lead/profile.md")),
     ("agents/ops-watcher/profile.md", include_str!("../templates/agents/ops-watcher/profile.md")),
     ("agents/reporter/profile.md", include_str!("../templates/agents/reporter/profile.md")),
+    ("memory/experiments.md", include_str!("../templates/memory/experiments.md")),
     ("memory/focus.md", include_str!("../templates/memory/focus.md")),
     ("memory/lessons.md", include_str!("../templates/memory/lessons.md")),
     ("memory/owner.md", include_str!("../templates/memory/owner.md")),
     ("memory/principles.md", include_str!("../templates/memory/principles.md")),
     ("memory/projects.md", include_str!("../templates/memory/projects.md")),
+    ("memory/review-evals.md", include_str!("../templates/memory/review-evals.md")),
     ("memory/taste.md", include_str!("../templates/memory/taste.md")),
     ("policies/autonomy.md", include_str!("../templates/policies/autonomy.md")),
+    ("policies/experiments.md", include_str!("../templates/policies/experiments.md")),
     ("policies/orchestration.md", include_str!("../templates/policies/orchestration.md")),
+    ("policies/review.md", include_str!("../templates/policies/review.md")),
+    ("policies/verification.md", include_str!("../templates/policies/verification.md")),
 ];
 
 /// Write every template missing from the mirror; returns the paths written.
