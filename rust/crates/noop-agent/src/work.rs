@@ -148,6 +148,22 @@ pub async fn claim(ctx: &Ctx, path: &Path, host: &str) -> Result<Option<PathBuf>
 /// How often a running task checks whether it was cancelled (one pull). Tests shorten it.
 pub static CANCEL_POLL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(30_000);
 
+const OUTAGE_WAIT_SECS: u64 = 600;
+/// After an hour of outages the failure counts like any other, so the owner hears about it.
+const MAX_OUTAGE_RETRIES: u32 = 6;
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Did the run die on a 5xx from the model API or its gateway?
+pub fn model_outage(error: &str) -> bool {
+    let e = error.to_lowercase();
+    ["internal server error", "bad gateway", "service unavailable", "gateway timeout", "overloaded_error", "api error: 5"]
+        .iter()
+        .any(|p| e.contains(p))
+}
+
 /// A finished task.
 #[derive(Debug, Clone)]
 pub struct Done {
@@ -163,6 +179,8 @@ pub async fn work_once(ctx: &Ctx, host: &str, agent: &dyn Agent) -> Result<Optio
         let pin = read_doc(p).ok().and_then(|d| d.meta.get("host").cloned()).unwrap_or_default();
         pin.is_empty() || pin == "any" || pin == host
     };
+    // a task waiting out a model outage is left alone until its time
+    let mine = |p: &PathBuf| mine(p) && read_doc(p).ok().and_then(|d| d.meta.get("not_before")?.parse::<u64>().ok()).is_none_or(|t| t <= now_secs());
     let Some(path) = inbox(ctx).into_iter().find(mine) else { return Ok(None) };
     let Some(active) = claim(ctx, &path, host).await? else { return Ok(None) };
     let doc = read_doc(&active)?;
@@ -238,6 +256,17 @@ pub async fn work_once(ctx: &Ctx, host: &str, agent: &dyn Agent) -> Result<Optio
             meta.insert("failed".into(), e.clone());
             meta.remove("claimed_by");
             meta.remove("started");
+            meta.remove("not_before");
+            // the model API being down says nothing about the task: wait and retry (upstream a8b854c, #606)
+            let outages: u32 = meta.get("outages").and_then(|n| n.parse().ok()).unwrap_or(0);
+            if model_outage(&e) && outages < MAX_OUTAGE_RETRIES {
+                meta.insert("outages".into(), (outages + 1).to_string());
+                meta.insert("not_before".into(), (now_secs() + OUTAGE_WAIT_SECS).to_string());
+                write_doc(&tasks_dir(ctx, "inbox").join(format!("{id}.md")), &meta, &body)?;
+                journal(ctx, host, &format!("↻ {id} model API outage; retrying in {} minutes", OUTAGE_WAIT_SECS / 60));
+                crate::commit(ctx, &format!("[{host}] retry {id} later")).await?;
+                return Err(e);
+            }
             // a task that keeps failing stops looping and asks the owner how to go on
             let failures: u32 = meta.get("failures").and_then(|n| n.parse().ok()).unwrap_or(0) + 1;
             meta.insert("failures".into(), failures.to_string());
@@ -421,5 +450,19 @@ mod tests {
         let ids: Vec<String> = inbox(&ctx).iter().map(|p| p.file_stem().unwrap().to_string_lossy().to_string()).collect();
         assert_eq!(ids, ["T-1", "T-2", "T-3"]);
         std::fs::remove_dir_all(&home).ok();
+    }
+}
+
+#[cfg(test)]
+mod outage_tests {
+    use super::model_outage;
+
+    #[test]
+    fn only_server_side_errors_are_outages() {
+        assert!(model_outage("copilot run: 503 Service Unavailable"));
+        assert!(model_outage("copilot run: API Error: 529 try later"));
+        assert!(model_outage("copilot session: 502 Bad Gateway"));
+        assert!(!model_outage("copilot run: 401 unauthorized"));
+        assert!(!model_outage("the test suite failed with 500 errors"));
     }
 }

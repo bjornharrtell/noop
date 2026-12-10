@@ -29,12 +29,44 @@ fn norm(cmd: &str) -> String {
     cmd.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
 
+/// Does this command push to `main` or `master`, however it is written: `origin main`, `-u origin main`, `HEAD:main`,
+/// `+refs/heads/main`, `git -C dir push ...`, or `--all`, which includes a local main (upstream 458175a, #578)? A bare
+/// `git push` is not caught; branch protection on GitHub is the backstop for that.
+fn pushes_default_branch(cmd: &str) -> bool {
+    cmd.split(['\n', ';', '&', '|', '(', ')']).any(|part| {
+        let words: Vec<&str> = part.split_whitespace().map(|w| w.trim_matches(['"', '\'', '`'])).collect();
+        (0..words.len()).filter(|&i| words[i] == "git" || words[i].ends_with("/git")).any(|i| {
+            let mut rest = words[i + 1..].iter();
+            // skip git's own options; `-C dir` and `-c key=value` take a value
+            let sub = loop {
+                match rest.next() {
+                    Some(&"-C" | &"-c") => {
+                        rest.next();
+                    }
+                    Some(w) if w.starts_with('-') => {}
+                    other => break other,
+                }
+            };
+            sub == Some(&"push")
+                && rest.any(|w| {
+                    let target = w.rsplit(':').next().unwrap_or(w).trim_start_matches('+');
+                    let target = target.strip_prefix("refs/heads/").unwrap_or(target);
+                    matches!(*w, "--all" | "--mirror") || matches!(target, "main" | "master")
+                })
+        })
+    })
+}
+
 /// Why this shell command is refused, if it is.
 pub fn blocked_shell(cmd: &str) -> Option<&'static str> {
     let c = norm(cmd);
-    // a force push is a rewrite of published history; a plain push is part of ordinary work
+    // a force push is a rewrite of published history; a plain push of a work branch is part of ordinary work
     if c.contains("git push") && (c.contains("--force") || c.contains(" -f ") || c.ends_with(" -f") || c.contains("--mirror")) {
         return Some("force-pushing is the owner's call");
+    }
+    // checked on the unfolded command, so each line of a script is read on its own
+    if pushes_default_branch(&cmd.to_lowercase()) {
+        return Some("pushing to main or master is the owner's call; push a branch and open a pull request");
     }
     for (needle, reason) in SHELL_BLOCKS {
         if c.contains(needle) {
@@ -122,7 +154,39 @@ mod tests {
         ] {
             assert!(blocked_shell(cmd).is_some(), "{cmd}");
         }
-        for cmd in ["git status", "git push origin main", "cargo test", "ls -la", "git commit -m x"] {
+        for cmd in ["git status", "cargo test", "ls -la", "git commit -m x"] {
+            assert!(blocked_shell(cmd).is_none(), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn nothing_pushes_to_main_or_master() {
+        for cmd in [
+            "git push origin main",
+            "git push origin master",
+            "git push -u origin main",
+            "git push upstream main --tags",
+            "git push origin +main",
+            "git push origin HEAD:main",
+            "git push origin HEAD:refs/heads/main",
+            "git push origin 'HEAD:main'",
+            "git -C /tmp/x push origin main",
+            "git -c a=b push origin main",
+            "cd repo && git push origin main",
+            "cargo test\ngit push origin main",
+            "git push --all origin",
+        ] {
+            assert!(blocked_shell(cmd).is_some(), "{cmd}");
+        }
+        for cmd in [
+            "git push",
+            "git push origin agent/fix-main",
+            "git push origin HEAD:agent/main-docs",
+            "git push -u origin main-docs",
+            "git commit -m 'push to main'",
+            "git push origin feature && git checkout main",
+            "git log origin/main",
+        ] {
             assert!(blocked_shell(cmd).is_none(), "{cmd}");
         }
     }

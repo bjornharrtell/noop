@@ -332,10 +332,20 @@ pub fn alert_due(prev: Option<(i64, f64)>, now_ms: i64, free_gb: f64) -> bool {
 struct Pace {
     reaped: i64,
     cleaned: i64,
-    alerted: Option<(i64, f64)>,
 }
 
-static PACE: Mutex<Pace> = Mutex::new(Pace { reaped: 0, cleaned: 0, alerted: None });
+/// The last low-disk alert, kept on this machine so a restart does not alert again (upstream 4e8f129, #556).
+fn read_alert(path: &std::path::Path) -> Option<(i64, f64)> {
+    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+}
+
+fn write_alert(path: &std::path::Path, alert: (i64, f64)) {
+    if let Ok(text) = serde_json::to_string(&alert) {
+        let _ = std::fs::write(path, text);
+    }
+}
+
+static PACE: Mutex<Pace> = Mutex::new(Pace { reaped: 0, cleaned: 0 });
 
 /// One governor pass between tasks: reap closed tasks' workspaces every 6 h; on a low disk (checked at most every
 /// 30 min) clean up in tiers and, if the disk stays low, send one debounced notice. Never fails.
@@ -370,9 +380,9 @@ pub async fn ensure_disk(ctx: &Ctx, host: &str, now_ms: i64) {
     if !disk_low(&s, &l) {
         return;
     }
-    let due = alert_due(PACE.lock().unwrap_or_else(|e| e.into_inner()).alerted, now_ms, s.disk_free_gb);
-    if due {
-        PACE.lock().unwrap_or_else(|e| e.into_inner()).alerted = Some((now_ms, s.disk_free_gb));
+    let state = ctx.home.join("disk-alert.json");
+    if alert_due(read_alert(&state), now_ms, s.disk_free_gb) {
+        write_alert(&state, (now_ms, s.disk_free_gb));
         let text = format!(
             "⚠️ {host} is still low on disk: {:.1}GB free ({}%) after automatic cleanup freed {}GB. Needs your attention.",
             s.disk_free_gb, s.disk_free_pct, gb(total)
@@ -419,6 +429,16 @@ mod tests {
         assert!(!disk_low(&ok, &l));
         assert!(disk_low(&Stats { disk_free_gb: 20.0, ..ok }, &l));
         assert!(disk_low(&Stats { disk_free_pct: 5.0, ..ok }, &l));
+    }
+
+    #[test]
+    fn the_last_alert_is_read_back_after_a_restart() {
+        let f = std::env::temp_dir().join(format!("noop-alert-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&f);
+        assert_eq!(read_alert(&f), None);
+        write_alert(&f, (5, 9.5));
+        assert_eq!(read_alert(&f), Some((5, 9.5)));
+        std::fs::remove_file(&f).ok();
     }
 
     #[test]

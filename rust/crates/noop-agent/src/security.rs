@@ -31,6 +31,16 @@ fn owners(ctx: &Ctx) -> Vec<String> {
         .collect()
 }
 
+/// Secret settings found in the shared config.toml, which sync uploads to the server and every machine.
+pub fn shared_secrets(config: &str) -> Vec<String> {
+    let Ok(d) = config.parse::<toml::Value>() else { return Vec::new() };
+    [("email", "pass"), ("server", "token"), ("notify", "slack_bot_token"), ("notify", "discord_bot_token")]
+        .iter()
+        .filter(|(s, k)| d.get(s).and_then(|t| t.get(k)).and_then(|v| v.as_str()).is_some_and(|v| !v.trim().is_empty()))
+        .map(|(s, k)| format!("[{s}] {k}"))
+        .collect()
+}
+
 /// `YYYY-MM-DD` (UTC) of a time in milliseconds.
 fn day(ms: i64) -> String {
     let days = ms.div_euclid(86_400_000);
@@ -125,6 +135,10 @@ pub async fn report(ctx: &Ctx) -> Vec<Finding> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let shared = shared_secrets(&std::fs::read_to_string(ctx.mirror().join("config.toml")).unwrap_or_default());
+        if !shared.is_empty() {
+            add(Level::Warn, M, format!("The shared config.toml (synced to the server and every machine) holds secrets: {}. Move them to config.local.toml (never synced) and change them", shared.join(", ")));
+        }
         for f in [ctx.config_path(), ctx.mirror().join("config.local.toml")] {
             let Ok(m) = std::fs::metadata(&f) else { continue };
             let mode = m.permissions().mode() & 0o777;
@@ -199,5 +213,18 @@ mod tests {
         assert!(r.starts_with("Noop security check · m1 · 1 high-risk, 1 warning(s)"), "{r}");
         assert!(r.contains("[Server]\n  ✓ 2FA is bound\n  ⚠ No IP allow-list"), "{r}");
         assert!(r.contains("[This machine]\n  ✗ noop.toml is readable"), "{r}");
+    }
+}
+
+#[cfg(test)]
+mod shared_tests {
+    use super::shared_secrets;
+
+    #[test]
+    fn secrets_in_the_shared_config_are_named() {
+        let c = "[email]\nto = \"a@b.c\"\npass = \"x\"\n[server]\ntoken = \"\"\n";
+        assert_eq!(shared_secrets(c), vec!["[email] pass".to_string()]);
+        assert!(shared_secrets("[email]\nto = \"a@b.c\"\n").is_empty());
+        assert!(shared_secrets("not toml [").is_empty());
     }
 }

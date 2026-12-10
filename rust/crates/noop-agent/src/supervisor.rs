@@ -274,56 +274,80 @@ pub fn supervise(ctx: &Ctx, host: &str, now_ms: i64, fleet: &Fleet) -> Result<Co
         }
     }
 
-    // 3. one card per cause, never about a task a supervisor card already covered
-    if !stuck.is_empty() {
-        let cause = "no-card";
-        let asked: std::collections::HashSet<String> = crate::decisions::open(ctx)
-            .into_iter()
-            .chain(crate::decisions::closed(ctx))
-            .filter(|c| c.meta.get("supervisor_cause").map(String::as_str) == Some(cause))
-            .flat_map(|c| crate::decisions::card_tasks(&c.meta))
-            .collect();
-        let fresh: Vec<Stuck> = stuck.into_iter().filter(|s| !asked.contains(&s.id)).collect();
-        if !fresh.is_empty() {
-            let did = crate::decisions::next_id(ctx);
-            let ids: Vec<&str> = fresh.iter().map(|s| s.id.as_str()).collect();
-            let lines: String = fresh.iter().map(|s| format!("- {} {} ({})\n", s.id, s.title, s.reason)).collect();
-            let options = [
-                "A: Let each task's agent decide: finish what it can, record the state of the rest and end — nothing stays parked",
-                "B: Wait one more round, then treat anything unfinished as A — at most a few more hours",
-                "C: Cancel these tasks — no further follow-up",
-            ];
-            let question: String = format!("{}: what to do with {} task(s)?", cause_label(cause), fresh.len()).chars().take(60).collect();
-            let mut meta = BTreeMap::new();
-            meta.insert("id".to_string(), did.clone());
-            meta.insert("task".into(), ids[0].to_string());
-            meta.insert("tasks".into(), ids.join(","));
-            meta.insert("agent".into(), "lead".into());
-            meta.insert("host".into(), host.into());
-            meta.insert("created".into(), crate::work::chrono_like_now());
-            meta.insert("supervisor_cause".into(), cause.into());
-            meta.insert("question".into(), question);
-            meta.insert("recommendation".into(), "A".into());
-            meta.insert("options".into(), options.join(" | "));
-            let body = format!(
-                "## Context\n{}. These tasks are stuck (requeueing them was tried first):\n{lines}Merge, release and external-message gates are not affected by this card.\n\n## Options\n{}\n",
-                cause_label(cause),
-                options.iter().map(|o| format!("- {o}\n")).collect::<String>()
-            );
-            write_doc(&ctx.mirror().join(format!("decisions/open/{did}.md")), &meta, &body)?;
-            for s in &fresh {
-                // parked under the card: answering it resumes every task (`decisions::answer` reads `tasks`)
-                let p = ctx.mirror().join(format!("tasks/blocked/{}.md", s.id));
-                let d = read_doc(&p)?;
-                let mut tm = d.meta.clone();
-                tm.insert("blocked_on".into(), did.clone());
-                tm.insert("status".into(), "needs_decision".into());
-                write_doc(&p, &tm, &d.body)?;
+    // 3. one open card per cause: later stalls join it instead of opening another (upstream a6598fe, #452)
+    let cause = "no-card";
+    let of_cause = |c: &crate::decisions::Card| c.meta.get("supervisor_cause").map(String::as_str) == Some(cause);
+    let open: Vec<_> = crate::decisions::open(ctx).into_iter().filter(of_cause).collect();
+    let asked: std::collections::HashSet<String> = open
+        .iter()
+        .cloned()
+        .chain(crate::decisions::closed(ctx).into_iter().filter(of_cause))
+        .flat_map(|c| crate::decisions::card_tasks(&c.meta))
+        .collect();
+    let fresh: Vec<Stuck> = stuck.into_iter().filter(|s| !asked.contains(&s.id)).collect();
+    if !fresh.is_empty() || open.len() > 1 {
+        let did = open.first().map(|c| c.id.clone()).unwrap_or_else(|| crate::decisions::next_id(ctx));
+        let mut ids: Vec<String> = Vec::new();
+        let mut lines = String::new();
+        for card in &open {
+            ids.extend(crate::decisions::card_tasks(&card.meta));
+            for l in card.body.lines().filter(|l| l.starts_with("- T-")) {
+                lines.push_str(&format!("{l}\n"));
             }
-            crate::work::journal(ctx, host, &format!("🧭 supervisor: {} → {did} ({})", cause_label(cause), ids.join(", ")));
+        }
+        for s in &fresh {
+            ids.push(s.id.clone());
+            lines.push_str(&format!("- {} {} ({})\n", s.id, s.title, s.reason));
+        }
+        let mut seen = std::collections::HashSet::new();
+        ids.retain(|id| seen.insert(id.clone()));
+        let options = [
+            "A: Let each task's agent decide: finish what it can, record the state of the rest and end — nothing stays parked",
+            "B: Wait one more round, then treat anything unfinished as A — at most a few more hours",
+            "C: Cancel these tasks — no further follow-up",
+        ];
+        // the question and context are rewritten, so the card shows every task it holds (upstream cba4c57, #505)
+        let question: String = format!("{}: what to do with {} task(s)?", cause_label(cause), ids.len()).chars().take(60).collect();
+        let mut meta = open.first().map(|c| c.meta.clone()).unwrap_or_default();
+        meta.insert("id".to_string(), did.clone());
+        meta.insert("task".into(), ids.first().cloned().unwrap_or_default());
+        meta.insert("tasks".into(), ids.join(","));
+        meta.insert("agent".into(), "lead".into());
+        meta.insert("host".into(), host.into());
+        meta.entry("created".into()).or_insert_with(crate::work::chrono_like_now);
+        meta.insert("supervisor_cause".into(), cause.into());
+        meta.insert("question".into(), question);
+        meta.insert("recommendation".into(), "A".into());
+        meta.insert("options".into(), options.join(" | "));
+        let body = format!(
+            "## Context\n{}. These tasks are stuck (requeueing them was tried first):\n{lines}Merge, release and external-message gates are not affected by this card.\n\n## Options\n{}\n",
+            cause_label(cause),
+            options.iter().map(|o| format!("- {o}\n")).collect::<String>()
+        );
+        write_doc(&ctx.mirror().join(format!("decisions/open/{did}.md")), &meta, &body)?;
+        for id in &ids {
+            // parked under the card: answering it resumes every task (`decisions::answer` reads `tasks`)
+            let p = ctx.mirror().join(format!("tasks/blocked/{id}.md"));
+            let Ok(d) = read_doc(&p) else { continue };
+            let mut tm = d.meta.clone();
+            tm.insert("blocked_on".into(), did.clone());
+            tm.insert("status".into(), "needs_decision".into());
+            write_doc(&p, &tm, &d.body)?;
+        }
+        // extra cards of the same cause are folded in; closed without an answer, so they are never a precedent
+        for extra in open.iter().skip(1) {
+            let mut m = extra.meta.clone();
+            m.insert("merged_into".into(), did.clone());
+            write_doc(&ctx.mirror().join(format!("decisions/closed/{}.md", extra.id)), &m, &extra.body)?;
+            let p = ctx.mirror().join(format!("decisions/open/{}.md", extra.id));
+            std::fs::remove_file(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+        }
+        crate::work::journal(ctx, host, &format!("🧭 supervisor: {} → {did} ({})", cause_label(cause), ids.join(", ")));
+        if open.is_empty() {
             n.cards += 1;
         }
     }
+
     Ok(n)
 }
 
@@ -445,6 +469,35 @@ mod tests {
         assert_eq!(t.meta.get("resumes").map(String::as_str), Some("D-0002"));
         assert!(t.body.contains("A: **A**"), "{}", t.body);
         assert!(ctx.mirror().join("tasks/blocked/T-0006.md").is_file(), "an open card is the owner's");
+        std::fs::remove_dir_all(h).ok();
+    }
+
+    #[test]
+    fn later_stalls_join_the_open_card() {
+        let h = home("join");
+        let ctx = Ctx::new("http://x", "k", &h);
+        let stuck = |id: &str| put(&ctx, &format!("tasks/blocked/{id}.md"), &[("id", id), ("title", "t"), ("supervisor_requeued", "yes")]);
+        stuck("T-0001");
+        assert_eq!(supervise(&ctx, "vps", 0, &Fleet::default()).unwrap().cards, 1);
+        stuck("T-0002");
+        assert_eq!(supervise(&ctx, "vps", 0, &Fleet::default()).unwrap().cards, 0);
+        let open = crate::decisions::open(&ctx);
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].meta.get("tasks").map(String::as_str), Some("T-0001,T-0002"));
+        assert!(open[0].question.contains("2 task(s)"), "{}", open[0].question);
+        assert!(open[0].body.contains("- T-0001") && open[0].body.contains("- T-0002"));
+
+        // a second card of the same cause (an older agent made it) is folded into the first
+        stuck("T-0003");
+        put(&ctx, "decisions/open/D-0002.md", &[("id", "D-0002"), ("task", "T-0003"), ("supervisor_cause", "no-card")]);
+        put(&ctx, "tasks/blocked/T-0003.md", &[("id", "T-0003"), ("blocked_on", "D-0002")]);
+        supervise(&ctx, "vps", 0, &Fleet::default()).unwrap();
+        assert_eq!(crate::decisions::open(&ctx).len(), 1);
+        assert!(crate::decisions::answer(&ctx, "D-0001", "A", "owner", "").unwrap());
+        for id in ["T-0001", "T-0002", "T-0003"] {
+            let t = read_doc(&ctx.mirror().join(format!("tasks/inbox/{id}.md"))).unwrap();
+            assert!(t.body.contains("> A: Let each task"), "{}", t.body);
+        }
         std::fs::remove_dir_all(h).ok();
     }
 

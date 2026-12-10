@@ -181,10 +181,34 @@ pub fn resume(ctx: &Ctx, task: &str, id: &str, question: &str, answer: &str, by:
     tmeta.remove("decision");
     tmeta.remove("status");
     tmeta.insert("resumes".into(), id.to_string());
-    let tbody = format!("{}\n\n## Decision {id} ({by})\nQ: {question}\nA: **{answer}**\nContinue the task accordingly.\n", tdoc.body.trim_end());
+    let options = read_doc(&dir(ctx, "closed").join(format!("{id}.md"))).ok().and_then(|c| c.meta.get("options").cloned());
+    let chosen = chosen_options(options.as_deref().unwrap_or(""), answer);
+    let tbody = format!("{}\n\n## Decision {id} ({by})\nQ: {question}\nA: **{answer}**\n{chosen}Continue the task accordingly.\n", tdoc.body.trim_end());
     write_doc(&ctx.mirror().join(format!("tasks/inbox/{task}.md")), &tmeta, &tbody)?;
     std::fs::remove_file(&blocked).map_err(|e| format!("{}: {e}", blocked.display()))?;
     Ok(true)
+}
+
+/// The full text of the option(s) an answer picks (`A`, `B,C`, `A: note`), so the resumed run acts on what the option
+/// says, not on the letter read against the question (upstream 2f347b5, #550). `options` is the card's ` | ` list. A
+/// free-text answer adds nothing.
+pub fn chosen_options(options: &str, answer: &str) -> String {
+    let letter = |s: &str| s.split([':', '：']).next().unwrap_or("").trim().to_ascii_uppercase();
+    let lines: Vec<String> = letter(answer)
+        .split([',', '，'])
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && p.len() <= 2)
+        .filter_map(|p| options.split(" | ").find(|o| letter(o) == p))
+        .map(|o| format!("> {}\n", o.trim()))
+        .collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    format!(
+        "Chosen option (act on this text, not on the letter or the question's wording; re-read it before any approve, \
+         request-changes, merge, close or publish):\n{}",
+        lines.concat()
+    )
 }
 
 /// What the judge decided.
@@ -241,4 +265,19 @@ pub async fn judge(ctx: &Ctx, id: &str, agent: &dyn crate::work::Agent) -> Resul
     let why = json.get("why").and_then(|v| v.as_str()).unwrap_or("a precedent covers it");
     answer(ctx, id, &picked, "system (precedent)", why)?;
     Ok(Judgement::Precedent(picked))
+}
+
+#[cfg(test)]
+mod chosen_tests {
+    use super::chosen_options;
+
+    #[test]
+    fn the_picked_options_are_quoted() {
+        let o = "A: do not accept | B: accept | C: ask again";
+        assert!(chosen_options(o, "A").ends_with("> A: do not accept\n"));
+        assert!(chosen_options(o, "b: after the release").ends_with("> B: accept\n"));
+        assert!(chosen_options(o, "A,C").ends_with("> A: do not accept\n> C: ask again\n"));
+        assert_eq!(chosen_options(o, "wait until Monday"), "");
+        assert_eq!(chosen_options("", "A"), "");
+    }
 }

@@ -246,10 +246,17 @@ pub fn resolve(ctx: &Ctx, id: &str, answer: &str, by: &str) -> Result<bool, Stri
     let Some(picked) = picks(answer, items.len()) else { return Ok(false) };
     // what follows the picks after a colon is the owner's note to the picked tasks
     let note = answer.split_once([':', '：']).map(|(_, n)| n.trim().to_string()).unwrap_or_default();
+    let mut vanished = String::new();
     for (i, tid) in items.iter().enumerate() {
         let p = ctx.mirror().join(format!("tasks/proposed/{tid}.md"));
-        let Ok(t) = read_doc(&p) else { continue };
         let ok = picked.contains(&(i + 1));
+        let Ok(t) = read_doc(&p) else {
+            // picked, but approved elsewhere or finished before the answer arrived: say where it went
+            if ok {
+                vanished.push_str(&format!("- {tid} ({})\n", task_home(ctx, tid)));
+            }
+            continue;
+        };
         let mut m = t.meta.clone();
         let src = m.get("source").cloned().unwrap_or_default();
         if ok {
@@ -261,7 +268,20 @@ pub fn resolve(ctx: &Ctx, id: &str, answer: &str, by: &str) -> Result<bool, Stri
         std::fs::remove_file(&p).map_err(|e| format!("{}: {e}", p.display()))?;
     }
     close_batch(ctx, &path, &doc, answer.trim(), by)?;
+    if !vanished.is_empty() {
+        let closed = card_path(ctx, "closed", id);
+        let c = read_doc(&closed)?;
+        write_doc(&closed, &c.meta, &format!("{}\n\n## Picked but no longer proposed\n{vanished}", c.body.trim_end()))?;
+    }
     Ok(true)
+}
+
+/// The queue folder a task sits in now.
+fn task_home(ctx: &Ctx, id: &str) -> &'static str {
+    ["inbox", "active", "blocked", "done", "rejected", "failed"]
+        .into_iter()
+        .find(|s| ctx.mirror().join(format!("tasks/{s}/{id}.md")).is_file())
+        .unwrap_or("gone")
 }
 
 #[cfg(test)]
@@ -281,6 +301,22 @@ mod tests {
         assert_eq!(strip_followups(a), "Done: tests pass.");
         assert!(parse_followups("no block").is_empty());
         assert!(parse_followups("```followups\nnot json\n```").is_empty());
+    }
+
+    #[test]
+    fn a_pick_that_left_the_queue_is_recorded() {
+        let c = ctx("gone");
+        let put = |rel: &str, meta: &[(&str, &str)]| {
+            let m = meta.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            let p = c.mirror().join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            write_doc(&p, &m, "body").unwrap();
+        };
+        put("decisions/open/P-0001.md", &[("id", "P-0001"), ("items", "T-0001")]);
+        put("tasks/done/T-0001.md", &[("id", "T-0001")]);
+        assert!(resolve(&c, "P-0001", "1", "owner").unwrap());
+        let closed = std::fs::read_to_string(c.mirror().join("decisions/closed/P-0001.md")).unwrap();
+        assert!(closed.contains("## Picked but no longer proposed\n- T-0001 (done)"), "{closed}");
     }
 
     #[test]

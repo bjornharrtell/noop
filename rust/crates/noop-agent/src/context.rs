@@ -2,8 +2,7 @@
 //! owner's memory (principles, owner, focus, taste, ...). Ported from `readTail`, `readAll`, `archiveAgentMemory` in
 //! upstream src/core.ts and the prompt sections of src/runner.ts, at upstream 74a2b35 (#422, #425, #437, #440, #445, #447).
 //!
-//! Sizes are in characters, as upstream's are (JavaScript string length), except the agent-memory archive budget,
-//! which upstream counts in bytes so CJK lessons are not under-counted.
+//! Sizes are in characters, as upstream's are (JavaScript string length).
 
 use crate::Ctx;
 use std::path::Path;
@@ -139,23 +138,23 @@ fn is_lesson(line: &str) -> bool {
     }
 }
 
-/// Over AGENT_MEMORY_BUDGET bytes, the oldest lessons of an agent's memory.md move verbatim to
+/// Over AGENT_MEMORY_BUDGET characters, the unit of the prompt tail (upstream aba8c0e, #446), the oldest lessons of an agent's memory.md move verbatim to
 /// memory-archive-<day>[-n].md beside it until it is back under AGENT_MEMORY_KEEP. Returns the archive files written.
 pub fn archive_agent_memory(f: &Path, source: &str, day: &str) -> Vec<std::path::PathBuf> {
     let Ok(text) = std::fs::read_to_string(f) else { return vec![] };
-    if text.len() <= AGENT_MEMORY_BUDGET {
+    if chars(&text) <= AGENT_MEMORY_BUDGET {
         return vec![];
     }
     let lines: Vec<&str> = text.split('\n').collect();
     let mut moved = vec![false; lines.len()];
-    let mut size = text.len();
+    let mut size = chars(&text);
     for (i, l) in lines.iter().enumerate() {
         if size <= AGENT_MEMORY_KEEP {
             break;
         }
         if is_lesson(l) {
             moved[i] = true;
-            size -= l.len() + 1;
+            size = size.saturating_sub(chars(l) + 1);
         }
     }
     let old: Vec<&str> = lines.iter().zip(&moved).filter(|(_, m)| **m).map(|(l, _)| *l).collect();
@@ -331,6 +330,15 @@ mod tests {
         assert!(s.contains("### principles.md\nrule 0\n"), "kept file keeps its start: {s}");
         assert!(s.contains("[… the rest of principles.md is cut;"));
         assert!(!s.contains("rule 39"));
+    }
+
+    #[test]
+    fn agent_memory_is_measured_in_characters() {
+        let d = tmp("cjk");
+        let f = d.join("memory.md");
+        // 3000 characters, 9000 bytes: under budget
+        std::fs::write(&f, format!("- {} _(T-1, 2026-11-01)_\n", "记".repeat(3000))).unwrap();
+        assert!(archive_agent_memory(&f, "T-9", "2026-11-30").is_empty());
     }
 
     #[test]

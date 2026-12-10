@@ -346,3 +346,28 @@ async fn the_whole_result_reaches_the_chat_linked_to_its_task() {
 
     std::fs::remove_dir_all(h).ok();
 }
+
+struct Down;
+impl Agent for Down {
+    fn run<'a>(&'a self, _prompt: &'a str, _cwd: &'a Path) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+        Box::pin(async { Err("copilot run: 503 Service Unavailable".to_string()) })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_model_outage_waits_instead_of_asking_the_owner() {
+    let base = server().await;
+    let h = home("outage");
+    let a = Ctx::new(&base, "k", &h);
+    task(&a, "T-0001", "ship it", "high");
+    noop_agent::commit(&a, "plan").await.unwrap();
+
+    assert!(work::work_once(&a, "host-a", &Down).await.is_err());
+    let t = work::read_doc(&a.mirror().join("tasks/inbox/T-0001.md")).unwrap();
+    assert_eq!(t.meta.get("outages").map(String::as_str), Some("1"));
+    assert!(!t.meta.contains_key("failures"), "not the task's fault");
+    // not retried before its time
+    assert!(work::work_once(&a, "host-a", &Down).await.unwrap().is_none());
+    assert!(!a.mirror().join("decisions/open").exists());
+    std::fs::remove_dir_all(h).ok();
+}
