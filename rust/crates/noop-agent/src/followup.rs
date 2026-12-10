@@ -127,6 +127,28 @@ pub fn context(ctx: &Ctx) -> String {
     format!("Open tasks:\n{}\nRecently finished:\n{}", list(&open, 30, true), list(&done, 8, false))
 }
 
+/// Give a task, open or closed, a new title. False when there is no such task or nothing changes.
+pub fn rename(ctx: &Ctx, id: &str, title: &str) -> Result<bool, String> {
+    if title.trim().is_empty() || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
+        return Ok(false);
+    }
+    for folder in ["proposed", "inbox", "active", "blocked", "done", "failed", "rejected"] {
+        let path = ctx.mirror().join(format!("tasks/{folder}/{id}.md"));
+        if !path.is_file() {
+            continue;
+        }
+        let doc = crate::work::read_doc(&path)?;
+        if doc.meta.get("title").map(String::as_str) == Some(title.trim()) {
+            return Ok(false);
+        }
+        let mut meta = doc.meta.clone();
+        meta.insert("title".into(), title.trim().to_string());
+        crate::work::write_doc(&path, &meta, &doc.body)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -371,3 +371,28 @@ async fn a_model_outage_waits_instead_of_asking_the_owner() {
     assert!(!a.mirror().join("decisions/open").exists());
     std::fs::remove_dir_all(h).ok();
 }
+
+struct Renamed(PathBuf);
+impl Agent for Renamed {
+    fn run<'a>(&'a self, _prompt: &'a str, _cwd: &'a Path) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let ctx = Ctx::new("http://x", "k", &self.0);
+            assert!(noop_agent::followup::rename(&ctx, "T-0001", "better name").unwrap());
+            Ok("done".to_string())
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rename_during_a_run_is_kept() {
+    let base = server().await;
+    let h = home("rename");
+    let a = Ctx::new(&base, "k", &h);
+    task(&a, "T-0001", "ship it", "high");
+    noop_agent::commit(&a, "plan").await.unwrap();
+
+    work::work_once(&a, "host-a", &Renamed(h.clone())).await.unwrap().unwrap();
+    let t = work::read_doc(&a.mirror().join("tasks/done/T-0001.md")).unwrap();
+    assert_eq!(t.meta.get("title").map(String::as_str), Some("better name"));
+    std::fs::remove_dir_all(h).ok();
+}

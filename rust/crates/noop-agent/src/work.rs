@@ -245,8 +245,14 @@ pub async fn work_once(ctx: &Ctx, host: &str, agent: &dyn Agent) -> Result<Optio
         crate::commit(ctx, &format!("[{host}] stopped {id}")).await?;
         return Ok(Some(Done { id, result: "cancelled by the owner".into() }));
     }
-    let body = read_doc(&active).map(|d| d.body).unwrap_or_else(|_| doc.body.clone());
+    let current = read_doc(&active).ok();
+    let body = current.as_ref().map(|d| d.body.clone()).unwrap_or_else(|| doc.body.clone());
     let followed_up = body.trim() != doc.body.trim();
+    // the owner may have renamed it while it ran
+    let mut doc = doc;
+    if let Some(title) = current.and_then(|d| d.meta.get("title").cloned()) {
+        doc.meta.insert("title".into(), title);
+    }
     let result = match ran {
         Ok(r) => r,
         Err(e) => {

@@ -18,7 +18,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  NSH_REF: nightly
+  NSH_REF: v0.9.0 # the NSH the merged client is built and tested with
 
 defaults:
   run:

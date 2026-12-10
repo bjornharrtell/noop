@@ -343,6 +343,36 @@ pub fn routes(app: &Arc<App>, c: &Connection, req: &Req, w: &Who) -> rusqlite::R
             to_inbox(app, c, json!({ "type": "cancel", "id": id, "done": b.get("done") == Some(&Value::Bool(true)) }))?;
             ok(json!({ "ok": true }))
         }
+        // the owner's new title for a task: the primary writes the task file (upstream 16cc94f, #574)
+        (Method::POST, "/api/tasks/rename") => {
+            if machine {
+                return Ok(Some(err("forbidden", 403)));
+            }
+            let b = req.json().unwrap_or(Value::Null);
+            let id = b.get("id").and_then(Value::as_str).unwrap_or("");
+            let title: String = b.get("title").and_then(Value::as_str).unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ").chars().take(120).collect();
+            if !CANCEL_ID.is_match(id) || title.is_empty() {
+                return Ok(Some(err("id and title required", 400)));
+            }
+            to_inbox(app, c, json!({ "type": "op", "op": { "tool": "rename_task", "id": id, "title": title } }))?;
+            // the stored dashboard shows it at once; the machine's next report carries the same title
+            if let Some(mut status) = kv_get(c, "status") {
+                let mut hit = false;
+                for list in ["active", "recent"] {
+                    for t in status.get_mut(list).and_then(Value::as_array_mut).into_iter().flatten() {
+                        if t["id"] == id {
+                            t["title"] = json!(title);
+                            hit = true;
+                        }
+                    }
+                }
+                if hit {
+                    kv_set(c, "status", &status)?;
+                    crate::stream::push_status(app, c);
+                }
+            }
+            ok(json!({ "ok": true, "id": id, "title": title }))
+        }
         (Method::GET, "/api/channels") => ok(tools::channels_view(&DbStore(c), app.now(), 100)),
         (Method::GET, "/api/channels/feed") => {
             let view = tools::channels_view(&DbStore(c), app.now(), 100);

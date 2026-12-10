@@ -142,9 +142,15 @@ async fn tasks_and_channels() {
     assert_eq!(s, 200);
     let (s, _) = t.machine("POST", "/api/tasks/cancel", Some(json!({ "id": "T-0001" }))).await;
     assert_eq!(s, 403, "owner-only");
+    let (s, r) = t.call("POST", "/api/tasks/rename", Some(&session), Some(json!({ "id": "T-0001", "title": "  new\n title " }))).await;
+    assert_eq!((s, r["title"].as_str()), (200, Some("new title")));
+    let (s, _) = t.call("POST", "/api/tasks/rename", Some(&session), Some(json!({ "id": "T-0001", "title": " " }))).await;
+    assert_eq!(s, 400);
+    let (s, _) = t.machine("POST", "/api/tasks/rename", Some(json!({ "id": "T-0001", "title": "x" }))).await;
+    assert_eq!(s, 403, "owner-only");
     let (_, r) = t.machine("GET", "/api/host/inbox?after=0", None).await;
     let types: Vec<&str> = r["items"].as_array().unwrap().iter().filter_map(|i| i["type"].as_str()).collect();
-    assert_eq!(types, ["message", "cancel", "channel"]);
+    assert_eq!(types, ["message", "cancel", "channel", "op"]);
     assert_eq!(r["items"][2], json!({ "seq": r["items"][2]["seq"], "type": "channel", "slug": "rel", "archived": true }));
     let _: Value = r;
 }

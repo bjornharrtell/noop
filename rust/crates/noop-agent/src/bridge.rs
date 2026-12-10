@@ -75,6 +75,19 @@ pub async fn step(ctx: &Ctx, host: &str, agent: &dyn Agent, wait_secs: u64) -> R
                         out.files = true;
                     }
                 }
+                // an owner action the app sends as an operation; renaming a task is the one this agent knows
+                "op" => {
+                    let op = item.get("op").cloned().unwrap_or_default();
+                    let field = |k: &str| op.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    if field("tool") == "rename_task" {
+                        crate::pull(ctx).await?;
+                        if crate::followup::rename(ctx, &field("id"), &field("title"))? {
+                            journal(ctx, host, &format!("✏️ {} renamed: {}", field("id"), field("title")));
+                            crate::commit(ctx, &format!("[{host}] rename {}", field("id"))).await?;
+                            out.files = true;
+                        }
+                    }
+                }
                 // a channel edit or a fleet update is written to the shared files: pull them in
                 "channel" | "update" => out.files = true,
                 _ => {}
