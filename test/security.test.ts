@@ -2,6 +2,7 @@
 import { expect, test } from "bun:test";
 import { checkAllowEdit, ipAllowed, normalizeAllowList, parseAllowList } from "../cloud/src/ipallow";
 import { withAllowIps } from "../src/cloud";
+import { sharedSecrets } from "../src/security";
 import { CODE_ALPHABET, CODE_LEN, CODE_RE, newCode, normCode } from "../cloud/src/authcode";
 import { okRedirect } from "../cloud/src/mcp";
 import { mediaHeaders } from "../cloud/src/uploads";
@@ -121,4 +122,11 @@ test("IP allow-list edits land in config.toml's [cloud] block", () => {
   expect(withAllowIps('[cloud]\nurl = "https://x"\n', "")).toBe('[cloud]\nurl = "https://x"\nallow_ips = ""\n');
   expect(withAllowIps('[fleet]\nprimary = "a"\n', "2.2.2.2")).toBe('[fleet]\nprimary = "a"\n\n[cloud]\nallow_ips = "2.2.2.2"\n');
   expect(Bun.TOML.parse(withAllowIps(noLine, "2.2.2.2"))).toMatchObject({ cloud: { allow_ips: "2.2.2.2" } });
+});
+
+test("shared config.toml: secrets that sync would upload are flagged", () => {
+  expect(sharedSecrets({ email: { to: "a@b.c", host: "smtp.example.com", pass: "abcd" }, server: { token: "" } })).toEqual(["[email] pass"]);
+  expect(sharedSecrets({ server: { token: "x".repeat(40) }, notify: { slack_bot_token: "xoxb-1", discord_bot_token: " " } })).toEqual(["[server] token", "[notify] slack_bot_token"]);
+  expect(sharedSecrets({ email: { to: "a@b.c", from: "Noop <hub@x.y>" } })).toEqual([]);
+  expect(sharedSecrets({})).toEqual([]);
 });

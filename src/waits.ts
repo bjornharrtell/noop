@@ -1,7 +1,7 @@
 // Wait tiers, routine silence and merge cards: pure rules the daemon applies (kept here so they are unit-tested).
 
 /** A wait on a person (owner clicks merge, answers a card, publishes by hand) vs. a wait on a machine (CI, a deploy). */
-import { L } from "./core";
+import { L, normalizeRequires } from "./core";
 
 /** event: a days-long external event (a stable release, someone else merging upstream); wait_check wakes it, the clock is a daily fallback. */
 export type WaitKind = "human" | "ci" | "event";
@@ -66,3 +66,18 @@ export const isNoChangeRoutine = (source: string | undefined, summary: string) =
 /** Re-parked on the same thing after a wake: nothing changed, so it is not news for the owner's channel. */
 export const sameWaitAgain = (meta: { resumed?: string; waiting_on?: string; wakes?: string }, waitingOn: string | undefined) =>
   meta.resumed === "yes" && (meta.waiting_on ?? "").trim() !== "" && (meta.waiting_on ?? "").trim() === (waitingOn ?? "").trim();
+
+/** Capabilities only a specific machine has: a followup that needs one is a check the fleet can still run elsewhere. */
+const VERIFY_CAP = /^(os:macos|os:windows|windows-vm|ios|android)$/;
+
+/** An owner request that came back "done" with its own real-device check spawned as a followup (macOS window, iOS/Android,
+ * Windows) is not finished for the owner yet: hold it like a delegation, so the owner gets one verified result after the
+ * check runs instead of a message about the gap now and a quiet one in the team channel later (T-13353, after Addy Osmani).
+ * `followups` must already be cleaned (cli followupsOf); `requires` goes through the same aliases the scheduler uses. */
+export function holdForVerification(meta: Record<string, string | undefined>, res: { status: string }, followups: { requires?: unknown }[], ownerWork: boolean): boolean {
+  if (res.status !== "done" || !ownerWork || meta.parent || meta.consolidating === "yes") return false;
+  return followups.some((f) => normalizeRequires(typeof f.requires === "string" ? f.requires : "").split(/[,|]/).some((c) => VERIFY_CAP.test(c)));
+}
+
+/** A held result whose device check never runs (no host has that capability online) still reaches the owner after this long. */
+export const HOLD_MAX_HOURS = 12;

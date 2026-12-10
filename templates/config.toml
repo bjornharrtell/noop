@@ -108,6 +108,7 @@ on_failure = true
 
 [gates]
 extra = []                            # more Claude Code tool patterns to hard-block, e.g. "Bash(kubectl delete:*)"; an owner decision does not unlock these
+# agent_merge = ["owner/repo"]          # repos whose green PRs agents may merge with `noop pr merge` (gh pr merge stays denied)
 
 # ------------------------------------------------------------------ routines (signal → task generators)
 # every: "15m" | "hourly" | "daily HH:MM" | "weekdays HH:MM" | "weekly MON HH:MM"
@@ -180,7 +181,7 @@ prompt = "Deep weekly evolution: 30-day window. Re-read every agent profile and 
 # host = "smtp.example.com"
 # port = 465
 # user = ""
-# pass = ""                           # put in the private data repo only
+# pass = ""                           # secret: put it in config.local.toml (never synced), not here
 # from = "Noop <hub@example.com>"
 
 # Optional: run automatic Worker/web deployments on a different machine from the primary.

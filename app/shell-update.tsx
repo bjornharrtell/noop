@@ -2,11 +2,11 @@ import { Text, View } from "nsh";
 import { L } from "./i18n";
 import { Button, colors } from "./ui";
 import { font, leading, space } from "./ui/tokens";
-import type { UpdateState } from "./update";
+import type { ShellUpdateState } from "./update";
 
-/** The optional native update lives with the installed shell's version, never in a dialog. */
-export function ShellUpdate(props: { state: UpdateState; onUpdate: () => void }) {
-  const update = () => props.state.kind === "shell" ? props.state : null;
+/** The optional native update lives with the installed shell's version; on the desktop pressing it opens NSH's update window (release notes, then install). */
+export function ShellUpdate(props: { state: ShellUpdateState | null; onUpdate: () => void }) {
+  const update = () => props.state;
   const busy = () => update()?.phase === "downloading" || update()?.phase === "installing";
   const label = () => {
     const u = update();

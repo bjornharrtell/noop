@@ -7,6 +7,17 @@
 import type { Cfg } from "./core";
 import { GH_REST_GATES } from "./github";
 
+/** Pushes that land on main/master, however the refspec is written: `origin main`, `-u origin main`,
+ *  `HEAD:main`, `HEAD:refs/heads/main`, `+main`, `main --tags`, `git -C dir push ...` (T-J0438). A `*` inside a Claude Code
+ *  rule is a wildcard over the whole command; rules that use it must not end in the legacy `:*` (it would read the `*`
+ *  literally). Each Bash subcommand of `cd x && git push ...` is checked on its own. Branches that only contain the
+ *  name (`agent/fix-main`, `main-docs`) still push; `noop push` runs git itself, outside the agent's Bash tool. */
+export function defaultBranchPushGates(branches = ["main", "master"]): string[] {
+  const refs = (b: string) => [` ${b}`, ` +${b}`, `:${b}`, ` refs/heads/${b}`, ` +refs/heads/${b}`, `:refs/heads/${b}`];
+  return ["git push *", "git -C * push *"].flatMap((push) =>
+    branches.flatMap((b) => refs(b).flatMap((r) => [`Bash(${push}${r})`, `Bash(${push}${r} *)`])));
+}
+
 /** "Must ask" actions (policies/autonomy.md): an owner decision may approve these for one task. */
 export const APPROVABLE_GATES = [
   "Bash(gh pr merge:*)",
@@ -15,8 +26,9 @@ export const APPROVABLE_GATES = [
   "Bash(gh repo edit:*)",
   "Bash(git push --force:*)",
   "Bash(git push -f:*)",
-  "Bash(git push origin main:*)",
-  "Bash(git push origin master:*)",
+  ...defaultBranchPushGates(),
+  "Bash(git push --all:*)", // every local branch, a local main included
+  "Bash(git push --mirror:*)",
   "Bash(cargo publish:*)",
   "Bash(npm publish:*)",
   "Bash(bun publish:*)",

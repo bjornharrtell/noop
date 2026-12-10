@@ -6,9 +6,9 @@ import { colors, motion } from "./theme";
  * A report overlays the conversation without resizing or remounting its chat.
  *
  * It is not modal: it covers only the chat region (`insetLeft` on), so the
- * navigation sidebar beside it stays usable while a report is open. A press
- * on the scrim over the chat or Escape closes it; it slides in from the right
- * edge as the scrim fades in, and back out as it closes.
+ * navigation sidebar beside it stays usable while a report is open. The chat
+ * is not dimmed: a press on it or Escape closes the reader, which slides in
+ * from the right edge and back out as it closes.
  */
 export function ReaderSheet(props: {
   open: boolean;
@@ -28,20 +28,22 @@ export function ReaderSheet(props: {
 
   // Stays made while it slides out, after `open` turns false.
   const shown = signal(false);
-  const scrim = createMotion({ initial: { opacity: 0 } });
   const panel = createMotion();
   const distance = () => (props.expanded ? props.availableWidth : props.width);
+  // `open` is derived from the report on show, so switching reports re-runs this with `open` still true: only an
+  // actual open or close plays the slide, not every report picked while the sheet is up.
+  let wasOpen = false;
   effect(() => {
     const open = props.open;
+    if (open === wasOpen) return;
+    wasOpen = open;
     untracked(() => {
       const from = distance();
       if (open) {
         shown.set(true);
-        void scrim.play({ ...motion.enter, keyframes: { opacity: [0, 1] } });
         void panel.play({ ...motion.enter, keyframes: { translateX: [from, 0] } });
       } else if (shown()) {
         const exit = { duration: 200, easing: motion.enter.easing };
-        void scrim.play({ ...exit, keyframes: { opacity: [1, 0] } });
         void panel.play({ ...exit, keyframes: { translateX: [0, from] } }).then(() => {
           if (!props.open) shown.set(false);
         });
@@ -53,7 +55,6 @@ export function ReaderSheet(props: {
     <If when={shown()}>
       <Overlay onCancel={() => { if (props.open) props.onClose(); }}
         style={{ top: 0, bottom: 0, right: 0, left: props.insetLeft, overflow: "hidden", pointerEvents: props.open ? "auto" : "none" }}>
-        <View class="bg-scrim" style={{ position: "absolute", top: 0, bottom: 0, left: 0, right: 0, ...scrim.style }} />
         <View style={{ flex: 1, ...panel.style }}>
           <ResizablePanelGroup
             handleClass="bg-border group-hover:bg-primary group-active:bg-primary"

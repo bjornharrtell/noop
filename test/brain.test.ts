@@ -83,6 +83,13 @@ test("writes are validated once, then performed by the store's acts", async () =
   expect(readFileSync(join(DATA, "tasks/inbox/T-0190.md"), "utf8")).toContain("priority: urgent");
   expect((await runTool(st, "reassign_task", { id: "T-0190", agent: "lead" })).ok).toBe(true);
   expect(readFileSync(join(DATA, "tasks/inbox/T-0190.md"), "utf8")).toMatch(/agent: lead[\s\S]*Reassigned/);
+  // a title, open or finished: only the title changes
+  expect(await bad("rename_task", { id: "T-0999", title: "x" })).toContain("not found");
+  expect(await bad("rename_task", { id: "T-0190", title: "  " })).toContain("title required");
+  expect((await runTool(st, "rename_task", { id: "T-0100", title: "  Fix the\n typo " })).ok).toBe(true);
+  const renamed = readFileSync(join(DATA, "tasks/done/T-0100.md"), "utf8");
+  expect(renamed).toContain("title: Fix the typo");
+  expect(renamed).not.toContain("Reassigned");
   expect((await runTool(st, "remember", { text: "Scrollbars keep the system size.", file: "memory/taste.md" })).ok).toBe(true);
   expect(((await runTool(st, "remember", { text: "Scrollbars keep the system size.", file: "memory/taste.md" })) as any).data.note).toBe("already there");
   expect(readFileSync(join(DATA, "memory/taste.md"), "utf8")).toMatch(/- Scrollbars keep the system size\. _\(owner, \d{4}-\d\d-\d\d, via chat\)_\n$/);
@@ -247,4 +254,55 @@ test("list_routines: a change made in settings wins over config.toml, as it does
   };
   const rows = listRoutines({ read: (p: string) => (files[p] === undefined ? undefined : { text: files[p] }) } as any);
   expect(rows.map((r) => [r.name, r.enabled, r.every])).toEqual([["macos-check", false, "1d"], ["nightly", true, "2h"]]);
+});
+
+test("a reply on an answered card tells the brain it is new work, not a second answer (T-12417)", () => {
+  put("decisions/closed/D-0165.md", "---\nid: D-0165\ntask: T-0405\nquestion: NSH #3822 怎么处理？\nanswer: B\n---\n## Context\nctx\n");
+  const c = context(store().st, { text: "我仍不能接受，快捷键应该始终保持英文", replyTo: "D-0165" });
+  expect(c).toContain("reply to decision card D-0165 (task T-0405");
+  expect(c).toContain("already answered (B). It is not a new answer to that card");
+  expect(c).toContain("amend_task T-0405");
+  expect(c).toContain("Never leave it without a task or a reply.");
+  rmSync(join(DATA, "decisions/closed/D-0165.md"));
+});
+
+test("only a bare acknowledgement may end without a reply or a task", async () => {
+  const { isAck } = await import("../src/brain");
+  for (const t of ["ok", "好的", "谢谢！", "收到", "👍", "  "]) expect(isAck(t)).toBe(true);
+  for (const t of ["不行", "我仍不能接受，快捷键应该始终保持英文", "D-0165 换成 A", "ok 但是标题要改"]) expect(isAck(t)).toBe(false);
+});
+
+test("github_status: brain-only tool reads a PR's live state through the store", async () => {
+  const { parseGithubRef } = await import("../cloud/src/tools");
+  expect(parseGithubRef("https://github.com/longbridge/nsh/pull/4134")).toEqual({ repo: "longbridge/nsh", number: 4134 });
+  expect(parseGithubRef("longbridge/nsh#12")).toEqual({ repo: "longbridge/nsh", number: 12 });
+  expect(parseGithubRef("#7", "o/r")).toEqual({ repo: "o/r", number: 7 });
+  expect(parseGithubRef("#7")).toBeNull();
+  expect(toolsFor("brain").some((t) => t.name === "github_status")).toBe(true);
+  expect(toolsFor("mcp").some((t) => t.name === "github_status")).toBe(false);
+  const asked: string[] = [];
+  const st = localStore({ acts: {}, status: () => ({}), feed: () => [], github: async (repo, n) => { asked.push(`${repo}#${n}`); return { state: "OPEN", review_decision: "CHANGES_REQUESTED" }; } });
+  const r = await runTool(st, "github_status", { ref: "https://github.com/longbridge/nsh/pull/4134" });
+  expect(r).toEqual({ ok: true, data: { state: "OPEN", review_decision: "CHANGES_REQUESTED" } });
+  expect(asked).toEqual(["longbridge/nsh#4134"]);
+  expect((await runTool(localStore({ acts: {}, status: () => ({}), feed: () => [] }), "github_status", { ref: "o/r#1" })).ok).toBe(false);
+});
+
+test("githubItem: trims gh pr view to a status summary, falls back to the issue", async () => {
+  const { githubItem } = await import("../src/brain");
+  const pr = await githubItem("o/r", 1, async (a) => a[0] === "pr" ? {
+    title: "t", state: "OPEN", isDraft: false, reviewDecision: "CHANGES_REQUESTED", headRefOid: "03d6b73abc", author: { login: "x" },
+    statusCheckRollup: [{ conclusion: "FAILURE" }, { status: "IN_PROGRESS" }, { conclusion: "SUCCESS" }], latestReviews: [], commits: [{ committedDate: "2026-12-07" }], comments: [],
+  } : null);
+  expect(pr).toMatchObject({ kind: "pr", state: "OPEN", head: "03d6b73", checks: { total: 3, failed: 1, pending: 1 }, last_commit_at: "2026-12-07" });
+  const is = await githubItem("o/r", 2, async (a) => a[0] === "issue" ? { title: "i", state: "CLOSED", comments: [] } : null);
+  expect(is).toMatchObject({ kind: "issue", state: "CLOSED" });
+  await expect(githubItem("o/r", 3, async () => null)).rejects.toThrow();
+});
+
+test("system prompt: status questions look things up instead of narrating missing records", async () => {
+  const { systemPrompt } = await import("../src/brain");
+  const p = systemPrompt();
+  expect(p).toContain("github_status");
+  expect(p).toMatch(/Never talk about your own lookup/);
 });

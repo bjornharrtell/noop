@@ -221,15 +221,18 @@ export const motion = {
 export const hovered = (): ViewStyle => ({ backgroundColor: alpha(colors.text, 0.1) });
 
 /**
- * The keyboard focus (`focusStyle`): the edge turns the theme's muted olive
- * `ring` and a 3-point halo of it lies around the view (`offset` moves the
- * halo out from the edge).
+ * The keyboard focus (`focusStyle`): the edge turns the theme's `ring` and a
+ * faint 2-point halo lies around the view (`offset` moves the halo out from
+ * the edge). The edge carries the focus; the halo stays a hint, as a darker,
+ * wider one read as a heavy shadow around fields. A control whose edge cannot
+ * show the ring (a switch has none, a primary button's fill is the ring's own
+ * tone) passes `strong`, and the halo takes the ring's color instead.
  */
-export const focusRing = (offset = 0): ViewStyle => ({
+export const focusRing = (offset = 0, strong = false): ViewStyle => ({
   borderColor: token("ring"),
   outlineStyle: "solid",
-  outlineWidth: 3,
-  outlineColor: isDark() ? "rgba(245,245,245,0.12)" : "rgba(17,17,17,0.10)",
+  outlineWidth: 2,
+  outlineColor: strong ? token("ring") : isDark() ? "rgba(245,245,245,0.05)" : "rgba(17,17,17,0.05)",
   outlineOffset: offset,
 });
 

@@ -90,7 +90,7 @@ export const press = { control: 0.96, row: 0.985 } as const;
 
 /**
  * A floating surface, for the composer and the sidebar: Apple's Liquid Glass where it is drawn (iOS 26, macOS 26), a
- * blur elsewhere. Linux and Android before 12 draw no backdrop, so they stay opaque there, or what is behind would show
+ * blur elsewhere. Linux, Windows and Android before 12 draw no backdrop, so they stay opaque there, or what is behind would show
  * through the text on it.
  */
 export const glass = (tint: string, cornerRadius: number): ViewStyle => ({
@@ -99,7 +99,7 @@ export const glass = (tint: string, cornerRadius: number): ViewStyle => ({
   borderWidth: 1,
   borderColor: alpha(colors.text, 0.1),
   boxShadow: "0 8px 28px rgba(0,0,0,0.1)",
-  ...(platform.os === "linux" || (platform.os === "android" && Number(platform.version) < 31)
+  ...(platform.os === "linux" || platform.os === "windows" || (platform.os === "android" && Number(platform.version) < 31)
     ? { backgroundColor: tint }
     : { backgroundColor: alpha(tint, 0.55), glassEffect: "regular" as const, backdropFilter: "blur(20px)" }),
 });

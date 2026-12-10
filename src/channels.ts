@@ -46,6 +46,14 @@ export function resolveChannels(picks: unknown): string[] {
   return [...out];
 }
 
+/** The standing Slack task (T-12667) carries whatever messages arrived, so its content says nothing about a work topic:
+ *  neither the planner nor its result may tag it (T-12666 landed in own-prs-ci and nsh-releases and was cancelled). */
+export const SLACK_SOURCE = "routine:slack-watch";
+export function taskChannels(meta: { source?: string; channels?: string }, picked: unknown): string {
+  if (meta.source === SLACK_SOURCE) return "";
+  return [...new Set([...(meta.channels ?? "").split(",").filter(Boolean), ...resolveChannels(picked)])].join(",");
+}
+
 /** The prompt section: the active channels and how to pick. */
 export function channelPrompt(): string {
   const act = channels().filter((c) => c.status === "active");

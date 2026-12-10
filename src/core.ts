@@ -44,7 +44,8 @@ export function loadConfig(): Cfg {
   // noop.toml = machine-local bootstrap (Worker url + machine token), outside DATA because DATA itself comes from the Worker
   // settings.json = changes made from the UI (shared via the data repo), applied over config.toml; config.local.toml wins last
   const ui = existsSync(P("settings.json")) ? JSON.parse(readFileSync(P("settings.json"), "utf8")) : {};
-  const cfg: Cfg = merge(merge(merge(sync.readHubToml(), read("config.toml")), ui), read("config.local.toml"));
+  const local = read("config.local.toml") as Cfg;
+  const cfg: Cfg = merge(merge(merge(sync.readHubToml(), read("config.toml")), ui), local);
   // built-in routines (src/builtin-routines.ts) unless config.toml defines one of the same name
   cfg.routine = Array.isArray(cfg.routine) ? cfg.routine : [];
   for (const b of BUILTIN_ROUTINES) if (!cfg.routine.some((r: any) => r.name === b.name)) {
@@ -55,8 +56,13 @@ export function loadConfig(): Cfg {
   // routine tweaks from the UI: { routines: { <name>: { enabled, every } } }
   for (const r of cfg.routine ?? []) Object.assign(r, ui.routines?.[r.name] ?? {});
   cfg.notify ??= {};
-  // the owner's own Cloudflare hub (hub cloud deploy) is the fixed address for clients and workers
-  if (cfg.cloud?.url) { cfg.server ??= {}; cfg.server.url ??= cfg.cloud.url; cfg.server.public_url ??= cfg.cloud.url; }
+  // the owner's own Cloudflare hub (hub cloud deploy) is the fixed address for clients and workers,
+  // overriding any legacy LAN [server].url left in config.toml from initial setup unless pinned in config.local.toml
+  if (cfg.cloud?.url) {
+    cfg.server ??= {};
+    if (!local.server?.url) cfg.server.url = cfg.cloud.url;
+    if (!local.server?.public_url) cfg.server.public_url = cfg.cloud.url;
+  }
   // public hub URL published by the primary's tunnel (fleet/hub.json) → workers and push links use it unless pinned locally
   if (existsSync(P("fleet", "hub.json"))) try {
     const { url } = JSON.parse(readFileSync(P("fleet", "hub.json"), "utf8"));
@@ -185,15 +191,69 @@ export function idTagFor(cfg: Cfg, host: string): string {
 
 // ------------------------------------------------------------------ tasks
 export type TaskOpts = {
-  agent?: string; cli?: string; host?: string; requires?: string; prefer?: string; weight?: string; repo?: string; priority?: string; source?: string;
+  agent?: string; cli?: string; host?: string; requires?: string; soft_pins?: string; prefer?: string; weight?: string; repo?: string; priority?: string; source?: string;
   extra?: Record<string, string>;
 };
 
-/** Capabilities of this machine: os:<linux|macos|windows>, host:<name>, plus config [host].caps (e.g. gpu, docker, home). */
+/** Plain-word capability tags every host and planner shares. Detected ones are found on the machine; the rest only the owner
+ *  sets (Settings → Machines, `fleet.host_tags`). Tasks name them in `requires`, e.g. "android" or "os:windows|windows-vm". */
+export const TAG_GLOSSARY: Record<string, string> = {
+  android: "Android emulator (adb + an AVD) for running and screenshotting Android builds",
+  ios: "Xcode with iOS simulators for iOS builds, runs and screenshots",
+  xcode: "Xcode installed (macOS/iOS builds, signing)",
+  docker: "Docker available",
+  "windows-vm": "a Windows guest on this machine for Windows builds and tests",
+  bench: "quiet machine reserved for performance benchmarks",
+  gpu: "real GPU and display for rendering / frame-rate measurement",
+  appstore: "signed in to upload to App Store Connect",
+};
+/** Common spellings a model or person invents for a tag, so a task asking for "os:android" still finds the Android host. */
+const TAG_ALIASES: Record<string, string> = {
+  "os:android": "android", "android-emulator": "android", emulator: "android",
+  "os:ios": "ios", "ios-simulator": "ios", simulator: "ios", "cli:xcodebuild": "xcode",
+  "windows": "os:windows|windows-vm", "os:windows": "os:windows|windows-vm",
+};
+/** Rewrites each requirement through the alias table ("os:android" → "android"); unknown words stay as written. */
+export function normalizeRequires(req?: string): string {
+  return [...new Set((req ?? "").split(",").map((r) => r.trim()).filter(Boolean)
+    .map((r) => [...new Set(r.split("|").flatMap((x) => {
+      const w = x.trim(), low = w.toLowerCase();
+      return (TAG_ALIASES[low] ?? (w.startsWith("host:") ? w : low)).split("|"); // tags are lowercase; host names keep their case
+    }))].join("|")))].join(",");
+}
+const tagWord = (t: unknown) => String(t ?? "").trim().toLowerCase().replace(/[^a-z0-9:._|-]/g, "").slice(0, 32);
+/** The owner's tags for one machine (`fleet.host_tags`, settable from the app). A leading "-" hides a detected tag. */
+export const ownerTags = (cfg: Cfg, host: string): string[] => {
+  const v = cfg.fleet?.host_tags?.[host];
+  return (Array.isArray(v) ? v : typeof v === "string" ? v.split(/[\s,]+/) : []).map(tagWord).filter(Boolean);
+};
+let detected: { at: number; tags: string[] } | null = null;
+/** Tags found on this machine, re-checked every 10 minutes (installing Xcode or an emulator shows up without a restart). */
+export function detectedTags(): string[] {
+  if (detected && Date.now() - detected.at < 600_000) return detected.tags;
+  const tags: string[] = [];
+  try {
+    const home = homedir();
+    if (process.platform === "darwin" && Bun.which("xcodebuild") && existsSync("/Applications/Xcode.app")) tags.push("xcode", "ios");
+    const sdk = process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT
+      || [join(home, "Library/Android/sdk"), join(home, "Android/Sdk"), join(home, "AppData/Local/Android/Sdk")].find(existsSync);
+    const avd = process.env.ANDROID_AVD_HOME || join(home, ".android", "avd");
+    if ((Bun.which("emulator") || (sdk && existsSync(join(sdk, "emulator")))) && existsSync(avd) && readdirSync(avd).some((f) => f.endsWith(".avd"))) tags.push("android");
+    if (Bun.which("docker")) tags.push("docker");
+  } catch {}
+  detected = { at: Date.now(), tags };
+  return tags;
+}
+
+/** Capabilities of this machine: os:<linux|macos|windows>, host:<name>, detected tags (android, ios…), config [host].caps,
+ *  and the owner's tags for it; "-tag" in the owner's list removes a detected one that is wrong. */
 export function hostCaps(cfg: Cfg): string[] {
   const os = process.platform === "darwin" ? "macos" : process.platform === "win32" ? "windows" : "linux";
-  const clis = ["claude", "codex", "gh", "cargo", "bun", "node"].filter((c) => Bun.which(c)).map((c) => `cli:${c}`);
-  return [`os:${os}`, `host:${hostName(cfg)}`, `arch:${process.arch}`, ...clis, ...(cfg.host?.caps ?? [])];
+  const clis = [...AGENT_CLIS, "gh", "cargo", "bun", "node"].filter((c) => Bun.which(c)).map((c) => `cli:${c}`);
+  const owner = ownerTags(cfg, hostName(cfg));
+  const hidden = owner.filter((t) => t.startsWith("-")).map((t) => t.slice(1));
+  const extra = [...detectedTags(), ...(cfg.host?.caps ?? []), ...owner.filter((t) => !t.startsWith("-"))].filter((t) => !hidden.includes(t));
+  return [...new Set([`os:${os}`, `host:${hostName(cfg)}`, `arch:${process.arch}`, ...clis, ...extra])];
 }
 
 /** One requirement; "a|b" means either cap will do (e.g. cli:bun|cli:node). */
@@ -230,7 +290,7 @@ export function newTask(title: string, body = "", o: TaskOpts = {}): string {
   title = asText(title);
   body = asText(body);
   // followups are model-written JSON, so any of these can arrive as a list or a number instead of a string
-  const requires = optText(o.requires), repo = optText(o.repo);
+  const requires = normalizeRequires(optText(o.requires)), repo = optText(o.repo);
   const id = nextId("T", P("tasks"));
   // work the owner asked for (directly or via a delegated parent) never needs re-approval
   const folder = o.extra?.origin !== "owner" && approvalGate(o.source ?? "owner") ? "proposed" : "inbox";
@@ -244,6 +304,22 @@ export function newTask(title: string, body = "", o: TaskOpts = {}): string {
 }
 
 export const which = (bin: string) => Bun.which(bin) !== null;
+
+/** The argv to spawn for `cmd`. On Windows an npm-installed CLI (`codex`) is a `.cmd` shim, and Bun refuses to pass an
+ *  argument holding `"` (the TOML strings of `-c approval_policy="never"` or an MCP server) through cmd.exe, so every
+ *  Codex run crashed before it started. Run the shim's Node entry point directly instead; anything else is unchanged. */
+export function unshim(cmd: string[], platform: string = process.platform, find: (bin: string) => string | null = Bun.which): string[] {
+  if (platform !== "win32" || !cmd.length) return cmd;
+  const bin = find(cmd[0]!);
+  if (!bin || !/\.(cmd|bat)$/i.test(bin)) return cmd;
+  let text = "";
+  try { text = readFileSync(bin, "utf8"); } catch { return cmd; }
+  const entry = text.match(/"%(?:dp0%|~dp0)\\?([^"%]+\.[cm]?js)"/i)?.[1];
+  if (!entry) return cmd;
+  const dir = dirname(bin);
+  const node = existsSync(join(dir, "node.exe")) ? join(dir, "node.exe") : find("node") ?? "node";
+  return [node, join(dir, entry), ...cmd.slice(1)];
+}
 
 /** Which CLI runs a task, strongest first:
  *  1. a CLI pinned on the task itself (`noop add --cli …`, a routine's `cli`): the owner naming one for this task;
@@ -272,9 +348,15 @@ export function cliHintPatch(meta: Record<string, string>, per: unknown, suggest
   return { cli_hint: hint };
 }
 
-/** The agent CLIs (claude, codex) installed on at least one of these hosts, read from their `cli:*` caps. */
+/** The agent CLIs Noop can run tasks with. Antigravity (`agy`) is opt-in: a task uses it only when the owner names it
+ *  (a member's CLIs in Settings or `noop add --cli agy`); the default stays Claude, then Codex. */
+export const AGENT_CLIS = ["claude", "codex", "agy"];
+/** How a CLI is called in the app and in notices. */
+export const cliName = (cli: string) => (cli === "claude" ? "Claude" : cli === "codex" ? "Codex" : cli === "agy" ? "Antigravity" : cli);
+
+/** The agent CLIs installed on at least one of these hosts, read from their `cli:*` caps. */
 export function fleetClis(caps: string[][]): string[] {
-  return ["claude", "codex"].filter((c) => caps.some((cs) => cs.includes(`cli:${c}`)));
+  return AGENT_CLIS.filter((c) => caps.some((cs) => cs.includes(`cli:${c}`)));
 }
 
 /** May quota/login failover switch this task to `cli`? Not when the owner's per-member config (`clis.agents`) leaves
@@ -361,13 +443,15 @@ let beatAccounts: ((cfg: Cfg) => unknown[]) | null = null;
 /** accounts.ts imports core, so it hands its reporter in instead of being imported here. */
 export const setBeatAccounts = (fn: (cfg: Cfg) => unknown[]) => { beatAccounts = fn; };
 
+/** The heartbeat's `seen` is stamped in the server's time: other machines judge "online" by it, and a machine with a
+ *  wrong clock otherwise drops off the fleet while it runs (T-12561). */
 export function heartbeat(cfg: Cfg, busy: number, stats?: unknown) {
   let accounts: unknown[] | undefined;
   try { accounts = beatAccounts?.(cfg); } catch {}
   const host = hostName(cfg);
   const f = P("fleet", "hosts", `${host}.json`);
   mkdirSync(dirname(f), { recursive: true });
-  writeFileSync(f, JSON.stringify({ host, caps: hostCaps(cfg), seen: now(), busy, version: "1", stats, ...runningRev(), lan: lanAddress(), update: updateState(), activity: agentActivity.size ? Object.fromEntries(agentActivity) : undefined, accounts } satisfies HostBeat, null, 2));
+  writeFileSync(f, JSON.stringify({ host, caps: hostCaps(cfg), seen: new Date(Date.now() + sync.clockSkewMs()).toISOString().replace(/\.\d+Z$/, "Z"), busy, version: "1", stats, ...runningRev(), lan: lanAddress(), update: updateState(), activity: agentActivity.size ? Object.fromEntries(agentActivity) : undefined, accounts } satisfies HostBeat, null, 2));
 }
 
 /** Caps of every machine that has ever written a heartbeat. Offline hosts stay listed, so a routine pinned to a
@@ -438,15 +522,39 @@ function yieldHeavy(meta: Record<string, string>, cfg: Cfg, myLoad: number, heav
     && heartPressure(h.stats) + 0.2 < myLoad && h.busy === 0);
 }
 
-export function pickTask(cfg: Cfg, myLoad = 0, heavyOk = true): string | null {
+/** `weight: exclusive` is for benchmarks that must run undisturbed. It starts only on a host with 0 running tasks, and
+ *  while it runs the host starts nothing else (see `exclusiveRunning`). Anti-starvation is kept simple and priority-based:
+ *  when the best candidate this host could run is exclusive and the host is busy, the host starts nothing and drains;
+ *  a lower-ranked exclusive task never holds the queue, it waits behind the others like any task.
+ *  A task that requires the `bench` capability is a measurement and is exclusive too, whatever its weight says: agents'
+ *  followups cannot set a weight, and parallel benchmark tasks on one host skewed each other's numbers (owner, T-13698). */
+export const isExclusive = (meta: Record<string, string>): boolean =>
+  meta.weight === "exclusive" || reqList(meta.requires).includes("bench");
+
+/** The exclusive task currently running on this host, if any (the tick loop starts nothing else while it runs). */
+export function exclusiveRunning(host: string, ids?: Set<string>): string | null {
+  for (const p of list(P("tasks", "active"), /^T-.*\.md$/)) {
+    const m = readDoc(p).meta;
+    if (m.claimed_by === host && isExclusive(m) && (!ids || ids.has(m.id))) return m.id;
+  }
+  return null;
+}
+
+/** `canStart` is asked last, for a task that passes every other gate: the daemon passes "this host has a usable account
+ *  for it" (accounts.ts taskAccount), so a task no account here can run now stays in the inbox for another host instead
+ *  of being claimed and put back — each such round trip is two commits to the Durable Object. */
+export function pickTask(cfg: Cfg, myLoad = 0, heavyOk = true, running = 0, canStart: (meta: Record<string, string>) => boolean = () => true): string | null {
   const caps = hostCaps(cfg);
   const rank: Record<string, number> = { urgent: 0, high: 1, normal: 2, low: 3 };
   const cands = list(P("tasks", "inbox"), /^T-.*\.md$/)
     .map((p) => ({ p, m: readDoc(p).meta }))
     // the planner decides where a task runs first; unplanned tasks wait for it (at most plan_wait_minutes)
-    .filter(({ m }) => (m.planned || Date.now() - Date.parse(m.created ?? "") > (cfg.fleet?.plan_wait_minutes ?? 3) * 60_000) && matches(m, caps) && chooseCli(m, cfg) && !yieldToPreferred(m, caps, cfg) && !yieldToPriority(m, cfg) && !yieldHeavy(m, cfg, myLoad, heavyOk))
+    .filter(({ m }) => (m.planned || Date.now() - Date.parse(m.created ?? "") > (cfg.fleet?.plan_wait_minutes ?? 3) * 60_000) && matches(m, caps) && chooseCli(m, cfg) && !yieldToPreferred(m, caps, cfg) && !yieldToPriority(m, cfg) && !yieldHeavy(m, cfg, myLoad, heavyOk) && canStart(m))
     .sort((a, b) => (rank[a.m.priority] ?? 2) - (rank[b.m.priority] ?? 2) || a.p.localeCompare(b.p));
-  return cands[0]?.p ?? null;
+  const top = cands[0];
+  if (!top) return null;
+  if (running > 0 && isExclusive(top.m)) return null; // drain this host for the waiting exclusive task
+  return (running > 0 ? cands.find(({ m }) => !isExclusive(m)) : top)?.p ?? null;
 }
 
 /** Move inbox → active and push. The Worker's compare-and-swap commit is the distributed lock between machines. */
@@ -516,27 +624,28 @@ export function remember(agent: string, lessons: string[] | undefined, source: s
 
 /** An agent's memory.md reaches its prompt through readTail(…, 8000) in runner.ts, so a longer file loses its oldest
  *  lessons without a trace. It used to be trimmed by hand on every evolve run: lead and rust-maintainer grew by 30–70 KB
- *  a day (T-10957, T-11568, T-11791). Over AGENT_MEMORY_BUDGET bytes (bytes, not characters: CJK lessons are 3 bytes
- *  each) the oldest lessons move verbatim to memory-archive-<date>[-n].md next to it until the file is back under
- *  AGENT_MEMORY_KEEP; headings and any other lines stay. A lesson is a "- " line ending in the " _(source, date)_" tag
- *  remember() adds: a hand-curated "- " rule (an architect's consolidated standing rules, usually at the top and so the
- *  oldest) is not one, so it is not the first thing to go. Archive files hold < 150 lines each, like the hand-made ones. */
+ *  a day (T-10957, T-11568, T-11791). Over AGENT_MEMORY_BUDGET characters — the unit the 8000-character prompt tail
+ *  counts in; bytes would archive a CJK file at a third of the room the prompt has (a 7500-byte Chinese memory is only
+ *  ~2500 characters, so the agent would see 2500 of its 8000) — the oldest "- " entries move verbatim to
+ *  memory-archive-<date>[-n].md next to it until the file is back under AGENT_MEMORY_KEEP; headings and any other lines
+ *  stay. A lesson is a "- " line ending in the " _(source, date)_" tag remember() adds: a hand-curated "- " rule (an
+ *  architect's consolidated standing rules, usually at the top and so the oldest) is not one, so it is not the first
+ *  thing to go. Archive files hold < 150 lines each, like the hand-made ones. */
 export const AGENT_MEMORY_BUDGET = 7500;
 export const AGENT_MEMORY_KEEP = 6000;
 const ARCHIVE_LINES = 140;
 const isLesson = (line: string) => line.startsWith("- ") && /_\([^()]*\)_\s*$/.test(line);
 
 export function archiveAgentMemory(f: string, source: string): string[] {
-  const bytes = (s: string) => Buffer.byteLength(s);
   const text = readFileSync(f, "utf8");
-  if (bytes(text) <= AGENT_MEMORY_BUDGET) return [];
+  if (text.length <= AGENT_MEMORY_BUDGET) return [];
   const lines = text.split("\n");
   const moved = new Set<number>();
-  let size = bytes(text);
+  let size = text.length;
   for (let i = 0; i < lines.length && size > AGENT_MEMORY_KEEP; i++) {
     if (!isLesson(lines[i])) continue;
     moved.add(i);
-    size -= bytes(lines[i]) + 1;
+    size -= lines[i].length + 1;
   }
   if (!moved.size) return [];
   const old = lines.filter((_, i) => moved.has(i));
@@ -647,4 +756,16 @@ export function agentName(agent: string): string {
   const p = P("agents", agent, "profile.md");
   const m = existsSync(p) ? readFileSync(p, "utf8").match(/^Name:\s*(.+)$/m) : null;
   return m ? m[1].trim() : agent;
+}
+
+/** A prompt as a child's stdin, through a private file rather than a pipe. Bun writes a `Blob` stdin from the event
+ *  loop, so a daemon busy in synchronous work (a sync scan of the data folder) leaves the pipe empty, and Claude's
+ *  `-p` gives up after 3s without stdin ("Input must be provided ..."). A file is readable at once. Bun opens it during
+ *  `spawn`, so call `done()` right after spawning: the child keeps its descriptor, the path disappears. */
+export function promptStdin(text: string): { stdin: ReturnType<typeof Bun.file>; done: () => void } {
+  const dir = join(HOME_DIR, "run");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const file = join(dir, `prompt-${crypto.randomUUID()}.txt`);
+  writeFileSync(file, text, { mode: 0o600 });
+  return { stdin: Bun.file(file), done: () => { try { rmSync(file, { force: true }); } catch {} } };
 }

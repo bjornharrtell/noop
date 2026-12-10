@@ -94,7 +94,9 @@ export function button(kind: ButtonKind = "secondary", o?: ButtonOptions) {
       return __kind(kind, o) === "secondary" ? finish.pressed : { opacity: 0.85 };
     },
     get focusStyle() {
-      return focusRing();
+      const k = __kind(kind, o);
+      // a filled primary or accent button has no edge that can show the ring, so its focus is the halo
+      return focusRing(0, k === "primary" || k === "accent");
     },
     disabledStyle: { opacity: 0.4 },
   };

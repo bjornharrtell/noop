@@ -1,15 +1,17 @@
 import { expect, test } from "bun:test";
-import { createUpdates, type FoundUpdate, type UpdateState, type UpdaterApi } from "../app/update";
+import { createUpdates, type FoundUpdate, type ShellUpdateState, type UpdateOptions, type UpdateState, type UpdaterApi } from "../app/update";
 
-function setup(found: FoundUpdate | null) {
+function setup(found: FoundUpdate | null, options: UpdateOptions = {}) {
   const states: UpdateState[] = [];
+  const shells: (ShellUpdateState | null)[] = [];
   const calls: string[] = [];
   const api: UpdaterApi = {
     check: async () => { calls.push("check"); return found; },
     download: async () => { calls.push("download"); },
     install: async () => { calls.push("install"); },
   };
-  return { api, calls, states, last: () => states[states.length - 1], updates: createUpdates(api, (s) => states.push(s)) };
+  const opts = { ...options, onShell: (s: ShellUpdateState | null) => shells.push(s) };
+  return { api, calls, states, shells, opts, last: () => states[states.length - 1], shell: () => shells[shells.length - 1] ?? null, updates: createUpdates(api, (s) => states.push(s), opts) };
 }
 const update = { version: "1.2.0", url: "https://example.com/a.tar.gz", canInstall: true };
 
@@ -76,15 +78,15 @@ test("a failed install says why and can be pressed again", async () => {
   expect(t.states.map((s) => s.kind)).toEqual(["ready", "installing", "failed", "installing"]);
 });
 
-function withPackages(found: { version: string; build: number } | null, restart = true) {
-  const t = setup(update);
+function withPackages(found: { version: string; build: number } | null, restart = true, options: UpdateOptions = {}) {
+  const t = setup(update, options);
   const packages = {
     check: async () => { t.calls.push("pkg-check"); return found; },
     download: async () => { t.calls.push("pkg-download"); },
     restart: restart ? async () => { t.calls.push("pkg-restart"); } : null,
   };
   const api = { ...t.api, packages };
-  const updates = createUpdates(api, (s) => t.states.push(s));
+  const updates = createUpdates(api, (s) => t.states.push(s), t.opts);
   return { ...t, api, packages, updates };
 }
 const pkg = { version: "1.2.0", build: 42 };
@@ -136,22 +138,25 @@ test("a running OTA no longer suppresses the shell update reported by NSH", asyn
   const t = withPackages(null);
   t.api.check = async () => ({ ...update, shell: true });
   await t.updates.check();
-  expect(t.last()).toMatchObject({ kind: "shell", phase: "available", version: update.version });
+  expect(t.shell()).toMatchObject({ phase: "available", version: update.version });
+  expect(t.states).toEqual([]);
   expect(t.calls).toEqual(["pkg-check"]);
 });
 
-test("OTA downloads first; the shell waits for a press, reports progress and restarts", async () => {
+test("OTA downloads first and keeps its restart; the shell waits for a press, reports progress and restarts", async () => {
   const t = withPackages(pkg);
   t.api.download = async (progress) => { t.calls.push("download"); progress?.(42); };
   await t.updates.check();
   expect(t.calls).toEqual(["pkg-check", "pkg-download", "check"]);
-  expect(t.last()).toMatchObject({ kind: "shell", phase: "available" });
+  // Both are offered: the sidebar restarts into the OTA, Settings offers the shell.
+  expect(t.last()).toEqual({ kind: "ready", version: pkg.version, package: true });
+  expect(t.shell()).toMatchObject({ phase: "available" });
   await t.updates.check();
   expect(t.calls.filter(c => c === "pkg-download").length).toBe(1);
   await t.updates.installShell();
   expect(t.calls.slice(-2)).toEqual(["download", "install"]);
-  expect(t.states).toContainEqual({ kind: "shell", version: update.version, url: update.url, canInstall: true, phase: "downloading", progress: 42, message: undefined });
-  expect(t.last()).toMatchObject({ kind: "shell", phase: "installing" });
+  expect(t.shells).toContainEqual({ version: update.version, url: update.url, canInstall: true, phase: "downloading", progress: 42, message: undefined });
+  expect(t.shell()).toMatchObject({ phase: "installing" });
 });
 
 test("Android and iOS shell links open only on request, without native download or install", async () => {
@@ -170,7 +175,7 @@ test("shell download failure is visible and retryable, and duplicate presses are
   await t.updates.check();
   t.api.download = async () => { throw new Error("offline"); };
   await t.updates.installShell();
-  expect(t.last()).toMatchObject({ kind: "shell", phase: "failed", message: "offline" });
+  expect(t.shell()).toMatchObject({ phase: "failed", message: "offline" });
   let finish!: () => void;
   t.api.download = async () => { t.calls.push("download"); await new Promise<void>(resolve => { finish = resolve; }); };
   const installing = t.updates.installShell();
@@ -213,7 +218,34 @@ test("on a phone a shell the app cannot install is never a store link in the sid
   const t = withPackages(null, false);
   t.api.check = async () => ({ ...update, canInstall: false, url: "https://apps.apple.com/app/id123" });
   await t.updates.check();
-  expect(t.last()).toMatchObject({ kind: "shell", phase: "available", version: "1.2.0" });
+  expect(t.shell()).toMatchObject({ phase: "available", version: "1.2.0" });
+  expect(t.states).toEqual([]);
+});
+
+test("the owner's case: OTA ready while a newer shell exists restarts into the OTA, and check now says it is downloaded", async () => {
+  const t = withPackages({ version: "1.2.9", build: 168 });
+  t.api.check = async () => ({ version: "1.2.9", url: "https://example.com/noop.tar.gz", canInstall: true, shell: false });
+  expect(await t.updates.checkNow()).toBe("ready");
+  expect(t.last()).toEqual({ kind: "ready", version: "1.2.9", package: true });
+  expect(t.shell()).toMatchObject({ version: "1.2.9", phase: "available" });
+  await t.updates.install();
+  expect(t.calls.at(-1)).toBe("pkg-restart");
+});
+
+test("iOS never offers the shell: the OTA is staged, and with no package there is nothing to press", async () => {
+  const ios = { offerShell: false };
+  const staged = withPackages(pkg, false, ios);
+  staged.api.check = async () => ({ ...update, canInstall: false, url: "https://apps.apple.com/app/id123" });
+  expect(await staged.updates.checkNow()).toBe("ready");
+  expect(staged.last()).toEqual({ kind: "staged", version: pkg.version });
+  expect(staged.shells).toEqual([]);
+  const none = withPackages(null, false, ios);
+  none.api.check = async () => ({ ...update, canInstall: false, url: "https://apps.apple.com/app/id123", shell: true });
+  expect(await none.updates.checkNow()).toBe("latest");
+  expect(none.states).toEqual([]);
+  expect(none.shells).toEqual([]);
+  await none.updates.installShell();
+  expect(none.calls).toEqual(["pkg-check"]);
 });
 
 test("check now runs the OTA flow and says what it found", async () => {
@@ -229,4 +261,22 @@ test("check now runs the OTA flow and says what it found", async () => {
   const shell = withPackages(null, false);
   shell.api.check = async () => ({ ...update, canInstall: false });
   expect(await shell.updates.checkNow()).toBe("shell");
+});
+
+test("a failed OTA restart is reported as failed, not hidden behind the shell", async () => {
+  const t = withPackages(pkg);
+  await t.updates.check();
+  t.packages.restart = async () => { throw new Error("busy"); };
+  await t.updates.install();
+  expect(t.last()).toMatchObject({ kind: "failed", package: true });
+  expect(t.shell()).toMatchObject({ phase: "available" });
+  expect(await t.updates.checkNow()).toBe("failed");
+});
+
+test("a blip in the package check keeps the downloaded OTA", async () => {
+  const t = withPackages(pkg);
+  await t.updates.check();
+  t.packages.check = async () => { throw new Error("offline"); };
+  await t.updates.check();
+  expect(t.last()).toEqual({ kind: "ready", version: pkg.version, package: true });
 });

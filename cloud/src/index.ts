@@ -19,7 +19,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { b64dec, b64enc, handleFiles, handleReadFiles, initFilesSchema } from "./files";
 import { FREE, LEAN, SHED, TARGET, latestOnly } from "./budget";
-import { CHANNEL_SLUG, channelDigest, channelsView, taskHistory, taskInfo } from "./tools";
+import { CHANNEL_SLUG, channelDigest, channelsView, TASK_ID, taskHistory, taskInfo } from "./tools";
 import { CODE_RE, newCode, normCode } from "./authcode";
 import { newSecret, otpauthUri, totpMatch } from "./totp";
 import { mediaResponse, ownerAttachments, sniffImage, uploadId, uploadProblem } from "./uploads";
@@ -28,7 +28,7 @@ import { loginCodeMail, mimeBody } from "./codemail";
 import { EmailMessage } from "cloudflare:email";
 
 import { GUEST_TOKEN, guestApi, guestJoin, guestWho, guestsAdmin, initGuestSchema } from "./guests";
-import { seal, secretProblem, unseal } from "./secrets";
+import { ACCOUNT_SECRET, seal, secretProblem, unseal } from "./secrets";
 import { type OAuthState, PENDING_TTL_MS, authorizeUrl, callbackPage, discover, freshTokens, oauthVar, pkceChallenge, randomToken, register, tokenRequest } from "./mcp-oauth";
 import { mcpServers } from "../../app/mcp-servers";
 
@@ -58,6 +58,7 @@ interface Env {
   HUB_LANG?: string;        // [owner] language: "en" gives English text, otherwise Simplified Chinese
   HUB_ALLOW_IPS?: string;   // optional source-IP allow-list (IPs / CIDRs, comma or space separated); set → everyone else gets 403
   HUB_TELEMETRY?: string;   // "off": no daily usage report (telemetry.ts); from [telemetry] enabled
+  HUB_DAILY_WRITE_BUDGET?: string; // optional deployment-specific SQLite row allowance for throttling
   NOOP_BUILD?: string;      // the Noop build date the primary deployed (a --var of noop cloud deploy)
 }
 
@@ -91,21 +92,23 @@ export default {
   async fetch(req: Request, env: Env): Promise<Response> {
     setLang(env.HUB_LANG);
     const url = new URL(req.url);
-    // Moved: machines still pointing here keep working (and pick up the new [cloud] url from the shared config).
-    // IP allow-list (HUB_ALLOW_IPS): checked before anything else, static assets included
-    if (env.HUB_ALLOW_IPS?.trim()) {
-      const { nets, bad } = parseAllowList(env.HUB_ALLOW_IPS);
-      if (bad.length) console.error(`HUB_ALLOW_IPS: ignored ${bad.join(" ")}`);
-      const ip = req.headers.get("cf-connecting-ip") ?? "";
-      if (!ipAllowed(ip, nets)) return ipBlocked(req, ip);
-    }
-    if (env.HUB_MOVED_TO) return fetch(new Request(env.HUB_MOVED_TO.replace(/\/$/, "") + url.pathname + url.search, req));
+    // The release channel is public (a redirect to the GitHub release assets, never hub data) and stays outside the
+    // IP allow-list: installed apps check for updates from whatever network they happen to run on.
     // NSH requests the signature and relative assets beside the channel manifest.
     const direct = /^\/api\/updates\/direct\/(latest\.json(?:\.sig)?|noop-[a-z0-9_.-]+)$/.exec(url.pathname);
     if (direct && (req.method === "GET" || req.method === "HEAD")) {
       const name = direct[1].startsWith("latest.") ? "direct-" + direct[1] : direct[1];
       return Response.redirect("https://github.com/huacnlee/noop/releases/latest/download/" + name, 302);
     }
+    // IP allow-list (HUB_ALLOW_IPS): everything else, static assets included
+    if (env.HUB_ALLOW_IPS?.trim()) {
+      const { nets, bad } = parseAllowList(env.HUB_ALLOW_IPS);
+      if (bad.length) console.error(`HUB_ALLOW_IPS: ignored ${bad.join(" ")}`);
+      const ip = req.headers.get("cf-connecting-ip") ?? "";
+      if (!ipAllowed(ip, nets)) return ipBlocked(req, ip);
+    }
+    // Moved: machines still pointing here keep working (and pick up the new [cloud] url from the shared config).
+    if (env.HUB_MOVED_TO) return fetch(new Request(env.HUB_MOVED_TO.replace(/\/$/, "") + url.pathname + url.search, req));
     const mcp = isMcpPath(url.pathname);
     if (mcp && req.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
     if (!mcp && HASHED.test(url.pathname) && req.method === "GET") return hashedAsset(req, env, url);
@@ -351,10 +354,14 @@ export class Hub extends DurableObject<Env> {
     }
   }
   /** The tightest of today's allowances, as a fraction of the free plan. */
-  used() { const u = this.today(); return Math.max(u.requests / FREE.requests, u.rowsRead / FREE.rowsRead, u.rowsWritten / FREE.rowsWritten); }
+  writeBudget() {
+    const n = Number(this.env.HUB_DAILY_WRITE_BUDGET);
+    return Number.isSafeInteger(n) && n > 0 ? n : FREE.rowsWritten;
+  }
+  used() { const u = this.today(); return Math.max(u.requests / FREE.requests, u.rowsRead / FREE.rowsRead, u.rowsWritten / this.writeBudget()); }
   level(): "ok" | "lean" | "shed" { const f = this.used(); return f < LEAN ? "ok" : f < SHED ? "lean" : "shed"; }
   usageView() {
-    return { ...this.today(), level: this.level(), dbBytes: this.ctx.storage.sql.databaseSize, free: FREE, target: TARGET,
+    return { ...this.today(), level: this.level(), dailyWriteBudget: this.writeBudget(), dbBytes: this.ctx.storage.sql.databaseSize, free: FREE, target: TARGET,
       sockets: { owner: this.ctx.getWebSockets("owner").length, host: this.ctx.getWebSockets("host").length } };
   }
 
@@ -934,6 +941,20 @@ export class Hub extends DurableObject<Env> {
       else this.sql.exec("INSERT OR REPLACE INTO secrets (name, sealed, updated) VALUES (?, ?, ?)", name as string, await seal(this.env.HUB_TOKEN, name as string, value as string), new Date().toISOString());
       return json({ secrets: this.sql.exec("SELECT name, updated FROM secrets ORDER BY name").toArray() });
     }
+    // the owner's AI-account editor shows the stored keys (masked until asked) and hosts, so they can be edited in place;
+    // only AI-account credentials come back this way, never other shared secrets
+    if (p === "/api/secrets/reveal" && m === "POST") {
+      if (who === "machine") return json({ error: "forbidden" }, 403);
+      const { names } = (await req.json().catch(() => ({}))) as { names?: unknown };
+      if (!Array.isArray(names) || names.length > 200 || !names.every((n) => typeof n === "string" && ACCOUNT_SECRET.test(n))) return json({ error: "AI account credential names only" }, 400);
+      const out: Record<string, string> = {};
+      for (const n of new Set(names as string[])) {
+        const r = this.sql.exec("SELECT sealed FROM secrets WHERE name = ?", n).toArray()[0];
+        const v = r ? await unseal(this.env.HUB_TOKEN, n, r.sealed as string) : null;
+        if (v !== null) out[n] = v;
+      }
+      return Response.json({ values: out }, { headers: { "Cache-Control": "no-store" } });
+    }
     if (p === "/api/secrets/values" && m === "GET") {
       if (who !== "machine") return json({ error: "forbidden" }, 403);
       const out: Record<string, string> = {};
@@ -959,6 +980,22 @@ export class Hub extends DurableObject<Env> {
       this.sql.exec("DELETE FROM mcp_oauth WHERE name = ?", url.searchParams.get("name") ?? "");
       return json({ servers: await this.mcpOAuthList() });
     }
+    if (p === "/api/insights" && m === "GET") return json(this.get("insights") ?? null);
+    if (p === "/api/insights/dismiss" && m === "POST") { // owner: "finished, no check needed"; the primary writes the tasks
+      if (who === "machine") return json({ error: "forbidden" }, 403);
+      const { ids: raw } = (await req.json().catch(() => ({}))) as { ids?: unknown };
+      const ids = Array.isArray(raw) ? raw.map(String).filter((id) => /^T-[\w]*\d{4}$/.test(id)).slice(0, 500) : [];
+      if (!ids.length) return json({ error: "ids required" }, 400);
+      this.toInbox({ type: "dismiss_verify", ids });
+      // drop them from the stored copy now, so a reload before the primary's next push doesn't bring them back
+      const cur = this.get("insights") as { verify?: { ids: string[]; oldest?: { id: string }[]; tasks?: { id: string }[] }[] } | null;
+      if (cur?.verify) {
+        const gone = new Set(ids);
+        cur.verify = cur.verify.map((g) => ({ ...g, ids: g.ids.filter((i) => !gone.has(i)), oldest: g.oldest?.filter((t) => !gone.has(t.id)), tasks: g.tasks?.filter((t) => !gone.has(t.id)) })).filter((g) => g.ids.length);
+        this.set("insights", cur);
+      }
+      return json({ ok: true, ids });
+    }
     if (p === "/api/settings" && m === "GET") return json(this.get("settings") ?? { current: {}, effective: {}, options: {} });
     if (p === "/api/tasks" && m === "GET") {
       return json(taskHistory(this.mcp.store(), { query: url.searchParams.get("q") ?? "", offset: Number(url.searchParams.get("offset")), limit: Number(url.searchParams.get("limit")) }));
@@ -978,6 +1015,18 @@ export class Hub extends DurableObject<Env> {
       this.toInbox({ type: "cancel", id, done: done === true });
       return json({ ok: true });
     }
+    if (p === "/api/tasks/rename" && m === "POST") { // owner: a task's new title; the primary writes the task file
+      if (who === "machine") return json({ error: "forbidden" }, 403);
+      const { id, title: raw } = (await req.json().catch(() => ({}))) as { id?: unknown; title?: unknown };
+      const title = typeof raw === "string" ? raw.trim().replace(/\s+/g, " ").slice(0, 120) : "";
+      if (typeof id !== "string" || !TASK_ID.test(id) || !title) return json({ error: "id and title required" }, 400);
+      this.toInbox({ type: "op", op: { tool: "rename_task", id, title } });
+      // the stored dashboard shows it at once; the primary's next push carries the same title
+      const st = this.get("status") as { active?: { id: string; title: string }[]; recent?: { id: string; title: string }[] } | null;
+      const hit = [...(st?.active ?? []), ...(st?.recent ?? [])].filter((t) => t.id === id);
+      if (st && hit.length) { for (const t of hit) t.title = title; this.set("status", st); this.pushStatus(); }
+      return json({ ok: true, id, title });
+    }
     if (p === "/api/channels" && m === "GET") return json(channelsView(this.mcp.store()));
     if (p === "/api/channels/feed" && m === "GET") { // the channel's digest, however far back the app's feed doesn't reach
       const c = channelsView(this.mcp.store()).channels.find((c) => c.slug === url.searchParams.get("slug"));
@@ -992,9 +1041,21 @@ export class Hub extends DurableObject<Env> {
       this.toInbox({ type: "channel", slug, ...(typeof goal === "string" ? { goal: goal.slice(0, 500) } : {}), ...(typeof archived === "boolean" ? { archived } : {}) });
       return json({ ok: true });
     }
+    if (p === "/api/briefing/feedback" && m === "POST") { // owner: "useful" / "not important" on an agent's flag
+      if (who === "machine") return json({ error: "forbidden" }, 403);
+      const { agent, useful } = (await req.json().catch(() => ({}))) as { agent?: unknown; useful?: unknown };
+      if (typeof agent !== "string" || !/^[\w-]{1,40}$/.test(agent) || typeof useful !== "boolean") return json({ error: "agent and useful required" }, 400);
+      this.toInbox({ type: "brief", agent, useful });
+      return json({ ok: true });
+    }
     if (p === "/api/fleet/update" && m === "POST") { // owner: every machine updates to the latest code; the primary acts on it
       if (who === "machine") return json({ error: "forbidden" }, 403);
       this.toInbox({ type: "update" });
+      return json({ ok: true });
+    }
+    if (p === "/api/slack/check" && m === "POST") { // owner: Settings → Slack → Check; the primary asks Slack and pushes the result
+      if (who === "machine") return json({ error: "forbidden" }, 403);
+      this.toInbox({ type: "slack_check" });
       return json({ ok: true });
     }
     if (p === "/api/fleet/auth" && m === "POST") { // owner: pin how one machine signs in to a CLI; the primary writes fleet/auth.json
@@ -1047,11 +1108,12 @@ export class Hub extends DurableObject<Env> {
       return json(this.append(e));
     }
     if (p === "/api/host/state" && m === "PUT") {
-      const { status, settings } = (await req.json()) as { status?: unknown; settings?: unknown };
+      const { status, settings, insights } = (await req.json()) as { status?: unknown; settings?: unknown; insights?: unknown };
       // over budget the dashboard refreshes at most every 10 minutes
       const shed = this.level() === "shed" && Date.now() - (this.flushed.get("status_at") ?? 0) < 10 * 60_000;
       if (status && !shed) { this.flushed.set("status_at", Date.now()); this.set("status", status); this.mcp.onChanged(["noop://status"]); this.pushStatus(); }
       if (settings) this.set("settings", settings);
+      if (insights) this.set("insights", insights);
       this.touchHost();
       // watchers: owner clients connected right now. With none, the primary skips live-activity-only refreshes.
       return json({ ok: true, watchers: this.ctx.getWebSockets("owner").length, level: this.level() });

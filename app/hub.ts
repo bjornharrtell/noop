@@ -1,7 +1,6 @@
 // noop: the server's shapes and the pure logic of the timeline (no UI, no I/O), shared by App.tsx and the tests.
 import { L } from "./i18n";
 import { isWaiting } from "./badge";
-import type { Grade } from "./grading";
 
 export type Kind = "notice" | "decision" | "menu" | "proposals" | "login" | "owner" | "system";
 
@@ -35,7 +34,7 @@ export type HostInfo = {
   /** Its private IPv4 address on the local network, when the machine found one. */
   lan?: string;
   clis?: string[];
-  accounts?: { cli: string; name: string; state: "ok" | "cooldown" | "login"; until?: string; model?: string;
+  accounts?: { cli: string; name: string; label?: string; state: "ok" | "cooldown" | "login" | "off"; until?: string; model?: string;
     /** How it signs in, as whom (email or API host, never a secret), the owner's pinned mode, and whether the next run uses it. */
     auth?: "oauth" | "api"; identity?: string; mode?: "auto" | "oauth" | "api"; active?: boolean }[];
   running?: { id: string; title: string; agent: string; started?: string; activity?: Activity }[];
@@ -68,19 +67,36 @@ export type TaskInfo = {
   /** state "active": its agent's latest sign of life. */
   activity?: Activity;
   runs?: { ts: string; host: string; cli: string; status: string; summary: string }[];
-  /** The agent's self-grade of its work (notes only on the task's own page, not in the status). */
-  grade?: Grade;
   steps?: { day?: string; time?: string; host?: string; kind?: string; text: string }[];
 };
+
+const ATTACHED = /\n*Attached images from the owner \(absolute paths[^\n]*\n((?:- [^\n]*(?:\n|$))+)/;
+
+/**
+ * A task request made from a chat message lists the owner's images as host paths for the agent (server `withAttachments`).
+ * The app cannot open those: it drops the list from the text and shows the images from the server's media instead, which
+ * keeps the same file names.
+ */
+export function requestAttachments(request: string): { text: string; attachments: string[] } {
+  const m = request.match(ATTACHED);
+  if (!m) return { text: request, attachments: [] };
+  const attachments = m[1].split("\n").map((l) => l.replace(/^- /, "").trim())
+    .filter((l) => l.startsWith("/") && !l.startsWith("("))
+    .map((l) => `/media/${l.slice(l.lastIndexOf("/") + 1)}`);
+  return { text: request.replace(m[0], m.index! + m[0].length < request.length ? "\n\n" : "").trim(), attachments };
+}
 
 /** A task is one chronological conversation, including results missing from the live feed. */
 export function taskConversation(task: TaskInfo, events: HubEvent[]): HubEvent[] {
   const all = [...events];
   const same = (text: string) => all.some((e) => e.text.trim() === text.trim());
-  if (task.request && !same(task.request)) all.push({
-    id: `request:${task.id}`, ts: task.created ?? task.started ?? events[0]?.ts ?? "1970-01-01T00:00:00Z",
-    from: "owner", kind: "owner", ref: task.id, text: task.request,
-  });
+  if (task.request && !same(task.request)) {
+    const { text, attachments } = requestAttachments(task.request);
+    all.push({
+      id: `request:${task.id}`, ts: task.created ?? task.started ?? events[0]?.ts ?? "1970-01-01T00:00:00Z",
+      from: "owner", kind: "owner", ref: task.id, text, ...(attachments.length ? { attachments } : {}),
+    });
+  }
   for (const [i, run] of (task.runs ?? []).entries()) {
     if (!run.summary || same(run.summary)) continue;
     all.push({ id: `run:${task.id}:${i}:${run.ts}`, ts: run.ts, from: `${task.agent}@${run.host}`,
@@ -158,6 +174,13 @@ export const timeOf = (iso: string) => {
   const d = new Date(iso);
   return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
 };
+/** A moment with its date, e.g. "Dec 5 16:02" / "12 月 5 日 16:02"; the year only when it is not this year. */
+export function dateTimeOf(iso: string, now = new Date()): string {
+  const d = new Date(iso);
+  const mon = MONTHS[d.getMonth()], m = d.getMonth() + 1, day = d.getDate(), y = d.getFullYear();
+  const date = y === now.getFullYear() ? L(`${mon} ${day}`, `${m} 月 ${day} 日`) : L(`${mon} ${day}, ${y}`, `${y} 年 ${m} 月 ${day} 日`);
+  return `${date} ${timeOf(iso)}`;
+}
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 export function dayLabel(key: string, now = new Date()): string {
   if (key === dayKey(now.toISOString())) return L("Today", "今天");
@@ -325,7 +348,9 @@ export type SettingsView = {
     max_parallel: number | null;
     media_days?: number;
     /** Machines and their task priority (higher takes tasks first; 0 by default). */
-    hosts?: { host: string; priority: number; primary?: boolean }[];
+    hosts?: { host: string; priority: number; primary?: boolean; tags?: string[]; caps?: string[] }[];
+    /** The primary's Slack connection and rules (src/slack.ts); absent on an older primary. */
+    slack?: SlackView;
   };
   options: { clis: string[][]; autonomy: string[] };
 };
@@ -335,6 +360,9 @@ const CLI_LABELS = (): Record<string, string> => ({
   "codex,claude": "Codex → Claude",
   "claude,codex": "Claude → Codex",
   codex: L("Codex only", "仅 Codex"),
+  "agy,claude": "Antigravity → Claude",
+  "claude,agy": "Claude → Antigravity",
+  agy: L("Antigravity only", "仅 Antigravity"),
 });
 export const cliKey = (clis: string[]) => clis.join(",");
 export const cliLabel = (clis: string[]) => CLI_LABELS()[cliKey(clis)] ?? clis.join(" → ");
@@ -358,6 +386,36 @@ export function everyLabel(every: string): string {
 }
 export const intervalsWith = (every: string) => (INTERVALS.includes(every) ? INTERVALS : [...INTERVALS, every]);
 
+/** The settings as the page shows them: what was saved (`current`) laid over what the primary last reported
+ *  (`effective`). Through the cloud a save only updates `current` until the primary reports back, so every control
+ *  that reads `effective` must find its saved value here, or it snaps back after "Saved". */
+export function settingsShown(v: SettingsView): SettingsView {
+  const current = (v.current ?? {}) as {
+    clis?: { agents?: Record<string, string[]> };
+    autonomy?: { agents?: Record<string, Autonomy> };
+    routines?: Record<string, { enabled?: boolean; every?: string }>;
+    host?: { max_parallel?: number };
+    media_days?: number;
+    fleet?: { host_priority?: Record<string, number>; host_tags?: Record<string, string[]> };
+    slack?: Partial<SlackRules>;
+  };
+  const e = v.effective;
+  const saved = current.slack ?? {};
+  const rules = e.slack && Object.fromEntries(Object.entries(saved).filter(([k, x]) => k in e.slack!.rules && x !== undefined && x !== null));
+  // turned on or off but the primary hasn't answered yet: say so instead of the old state
+  const state = e.slack && typeof saved.enabled === "boolean" && saved.enabled !== e.slack.rules.enabled
+    ? (saved.enabled ? "connecting" : "off") : e.slack?.state;
+  return { ...v, effective: { ...e,
+    agents: e.agents.map((a) => ({ ...a, clis: current.clis?.agents?.[a.id] ?? a.clis, autonomy: current.autonomy?.agents?.[a.id] ?? a.autonomy })),
+    routines: e.routines.map((r) => ({ ...r, ...current.routines?.[r.name] })),
+    max_parallel: current.host?.max_parallel ?? e.max_parallel,
+    media_days: current.media_days ?? e.media_days,
+    // the cloud answers a save with the saved `current` but the previous `effective` until the primary pushes again
+    hosts: e.hosts?.map((h) => ({ ...h, priority: current.fleet?.host_priority?.[h.host] ?? h.priority, tags: current.fleet?.host_tags?.[h.host] ?? h.tags })),
+    slack: e.slack && { ...e.slack, state: state!, rules: { ...e.slack.rules, ...rules } },
+  } };
+}
+
 /** The PUT bodies the settings screen sends (whitelisted keys of the hub). */
 /** How long images are kept, in days: the choices and the one in force (7 by default). */
 export const MEDIA_DAYS = [7, 14, 30, 90];
@@ -366,7 +424,30 @@ export const mediaDaysOf = (v: SettingsView | null | undefined): number => {
   return MEDIA_DAYS.includes(d) ? d : 7;
 };
 
+export type SlackRules = { enabled: boolean; channels: string[]; daily_limit: number; signature: string };
+/** One line of a Slack Check (src/slack.ts `checkSlack`): id "app_token", "user_token", "scope:<s>" or "channel:<ID>". */
+export type SlackCheckItem = { id: string; status: "ok" | "warn" | "fail"; detail?: string; code?: string };
+export type SlackCheck = { at: string; items: SlackCheckItem[] };
+export type SlackView = {
+  state: "off" | "setup" | "connecting" | "connected" | "error";
+  team?: string; user?: string; error?: string;
+  /** allowed channels' names by ID, when the Slack app may read them */
+  names?: Record<string, string>;
+  /** the last Check (Settings → Slack → Check), from the primary */
+  check?: SlackCheck;
+  received: number; replied: number; waiting: number;
+  rules: SlackRules;
+  manifest: unknown;
+};
+/** The page on api.slack.com that creates the Noop app from its manifest, filled in. */
+export const slackCreateUrl = (manifest: unknown) => `https://api.slack.com/apps?new_app=1&manifest_json=${encodeURIComponent(JSON.stringify(manifest))}`;
+/** Channel IDs typed by the owner ("C0123ABCD, C0456" or links to them) → the IDs. */
+export const slackChannels = (text: string): string[] => [...new Set((text.toUpperCase().match(/\b[CGD](?=[A-Z0-9]*\d)[A-Z0-9]{6,14}\b/g) ?? []))];
+/** How Noop's default signature reads in Slack (src/slack.ts `signature`), for the settings preview. */
+export const slackSignature = (user?: string) => `🤖 Noop (lead) · Opus 5.5 acting for @${user || "you"}`;
+
 export const patches = {
+  slack: (rules: Partial<SlackRules>) => ({ slack: rules }),
   clis: (agent: string, clis: string[]) => ({ clis: { agents: { [agent]: clis } } }),
   autonomy: (agent: string, level: string) => ({ autonomy: { agents: { [agent]: level } } }),
   routine: (name: string, change: { enabled?: boolean; every?: string }) => ({ routines: { [name]: change } }),
@@ -448,7 +529,13 @@ export function firstUnread(events: HubEvent[], seenTs: string | null): string |
 
 export type DataFile = { path: string; size: number; updated?: string; version?: number };
 export type RuleItem = { path: string; title: string; detail: string };
-export type RuleGroup = { key: string; title: string; hint: string; items: RuleItem[] };
+/** `older` is history (archived memory, older precedents): folded under one row so the files in force stay on screen. */
+export type RuleGroup = { key: string; title: string; hint: string; items: RuleItem[]; older: RuleItem[] };
+
+/** Precedents shown before the fold; the rest (hundreds of closed cards) open on demand. */
+export const RECENT_PRECEDENTS = 20;
+/** Archived memory: superseded entries moved out verbatim (memory/archive/, principles-archive-*.md). Never inlined into prompts. */
+const isArchived = (path: string) => /archive/i.test(path);
 
 /** The prefixes listed, in the order shown. */
 export const RULE_PREFIXES = ["policies/", "memory/", "agents/", "decisions/closed/"] as const;
@@ -464,11 +551,14 @@ export function groupRules(lists: Record<string, DataFile[]>): RuleGroup[] {
     .map((f) => f.path.match(/^agents\/([^/]+)\/(profile|memory)\.md$/i))
     .filter((m): m is RegExpMatchArray => !!m)
     .map((m) => ({ path: m[0], title: `${m[1]} · ${m[2].toLowerCase() === "profile" ? L("Profile", "档案") : L("Memory", "记忆")}`, detail: day(lists["agents/"]!.find((f) => f.path === m[0])!) }));
+  const memory = md("memory/").map((f) => plain(f, f.path.slice("memory/".length).replace(/\.md$/i, "")));
+  const newest = (a: DataFile, b: DataFile) => ((b.updated ?? "") < (a.updated ?? "") ? -1 : (b.updated ?? "") > (a.updated ?? "") ? 1 : a.path < b.path ? 1 : -1);
+  const decisions = [...md("decisions/closed/")].sort(newest).map((f) => plain(f));
   return [
-    { key: "policies", title: L("Rules", "规则"), hint: L("Rules the whole team follows, including the ones you set for each project.", "全队遵守的规则，包括你为各项目定的规则。"), items: md("policies/").map((f) => plain(f, f.path.slice("policies/".length).replace(/\.md$/i, ""))) },
-    { key: "memory", title: L("My preferences", "我的偏好"), hint: L("Your preferences, principles and lessons the team has noted.", "团队记下的你的偏好、原则和教训。"), items: md("memory/").map((f) => plain(f, f.path.slice("memory/".length).replace(/\.md$/i, ""))) },
-    { key: "agents", title: "Agents", hint: L("Each member's profile and memory.", "每个成员的档案和记忆。"), items: agents },
-    { key: "decisions", title: L("Precedents", "决策先例"), hint: L("Settled decisions; similar questions follow them.", "已经拍板的决策，之后同类问题照此处理。"), items: md("decisions/closed/").map((f) => plain(f)).sort((a, b) => (a.title < b.title ? 1 : -1)) },
+    { key: "policies", title: L("Rules", "规则"), hint: L("Rules the whole team follows, including the ones you set for each project.", "全队遵守的规则，包括你为各项目定的规则。"), items: md("policies/").map((f) => plain(f, f.path.slice("policies/".length).replace(/\.md$/i, ""))), older: [] },
+    { key: "memory", title: L("My preferences", "我的偏好"), hint: L("Your preferences, principles and lessons the team has noted. Archives hold superseded entries.", "团队记下的你的偏好、原则和教训。归档里是被替换的旧条目。"), items: memory.filter((it) => !isArchived(it.path)), older: memory.filter((it) => isArchived(it.path)) },
+    { key: "agents", title: "Agents", hint: L("Each member's profile and memory.", "每个成员的档案和记忆。"), items: agents, older: [] },
+    { key: "decisions", title: L("Precedents", "决策先例"), hint: L("Settled decisions, newest first; similar questions follow them.", "已经拍板的决策，最新的在前，之后同类问题照此处理。"), items: decisions.slice(0, RECENT_PRECEDENTS), older: decisions.slice(RECENT_PRECEDENTS) },
   ];
 }
 
@@ -517,6 +607,18 @@ export function updateLine(h: HostInfo, request: string | undefined, now = Date.
     case "failed": return { text: L(`Update failed: ${u.detail ?? "unknown reason"}`, `更新失败：${u.detail ?? "原因未知"}`), tone: "bad", busy: false };
     default: return { text: u.state, tone: "muted", busy: false };
   }
+}
+
+/** The owner's own "update all machines" click, from the confirm until the hub reports the request: `prev` is the request the status showed before. */
+export type FleetRequest = { since: number; prev?: string; error?: string };
+
+/** The button's line between the click and the machines' own progress, so it is busy (not clickable again) at once; null once the hub has the request. */
+export function requestLine(req: FleetRequest | null | undefined, s: Status | null | undefined, now = Date.now()): UpdateLine | null {
+  if (!req) return null;
+  if (req.error) return now - req.since < UPDATE_SHOWN_MS ? { text: L(`Couldn't start the update: ${req.error}. Try again.`, `没能发起更新：${req.error}，请重试。`), tone: "bad", busy: false } : null;
+  if (s?.update?.at && s.update.at !== req.prev) return null; // the hub has it: each machine's line takes over
+  if (now - req.since > UPDATE_SILENT_MS) return { text: L("The primary machine hasn't picked up the request yet: check that it is online, then try again.", "主控机还没接到更新请求：请确认它在线后重试。"), tone: "bad", busy: false };
+  return { text: L("Asking every machine to update…", "正在通知所有机器更新…"), tone: "busy", busy: true };
 }
 
 /** The fleet's update as one line: "正在更新 · 1/3 完成", or null when nothing is on the way. */

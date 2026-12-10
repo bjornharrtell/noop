@@ -30,10 +30,11 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # `nightly` builds against the commit of the current NSH nightly release and reuses its prebuilt CLI and runtimes,
-  # so a release does not compile NSH. Pin a commit only when Noop needs NSH changes the nightly does not have yet.
+  # The NSH release Noop is packaged with: the repository variable NSH_VERSION (`v0.9.0`, `nightly`, or a commit to
+  # build from source), so switching needs no commit: `gh variable set NSH_VERSION -R huacnlee/noop -b v0.9.0`.
+  # A release tag reuses that release's prebuilt CLI and runtimes, so a release does not compile NSH.
   # Every job resolves it the same way, so all client runtimes and the OTA package share one commit.
-  NSH_REF: nightly
+  NSH_REF: ${{ vars.NSH_VERSION || 'nightly' }}
 
 defaults:
   run:
@@ -219,6 +220,20 @@ jobs:
           cd assets
           for f in *; do l=$(printf '%s' "$f" | tr '[:upper:]' '[:lower:]'); [ "$f" = "$l" ] || mv "$f" "$l"; done
           ls -l
+      # The release notes the desktop update window (nsh/updater promptForUpdate) shows: the release's own text when
+      # it was written before tagging (`gh release create --draft --notes-file`), else GitHub's generated notes.
+      # The manifest is signed, so its notes are fixed here; editing the release body later does not reach them.
+      - name: Write the update notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          notes="$RUNNER_TEMP/notes.md"
+          gh release view "$GITHUB_REF_NAME" --json body --jq .body > "$notes" 2> /dev/null || : > "$notes"
+          if [[ -z "$(tr -d '[:space:]' < "$notes")" ]]; then
+            gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" -f tag_name="$GITHUB_REF_NAME" --jq .body > "$notes"
+          fi
+          cat "$notes"
       # OTA: the app's code as a package signed with the release key (certified by the root whose public key is in
       # nsh.json). Installed apps on every platform, iOS and Android included, run it from their next launch when
       # its build is newer than theirs and their NSH runtime is new enough; otherwise they take the whole app below.
@@ -261,6 +276,7 @@ jobs:
             esac
           fi
           nsh update-manifest assets/noop-"$version"-*.tar.gz assets/noop-"$version"-*.zip --entry . --out "$RUNNER_TEMP/direct-manifest" --key "$RUNNER_TEMP/keys/release.secret" \
+            --notes "$RUNNER_TEMP/notes.md" \
             --package assets/noop-"$version".nshpkg \
             --link "android=https://github.com/$GITHUB_REPOSITORY/releases/latest/download/noop-android.apk" "${links[@]}"
           mv "$RUNNER_TEMP/direct-manifest/latest.json" assets/direct-latest.json

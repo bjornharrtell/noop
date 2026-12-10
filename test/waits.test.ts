@@ -52,3 +52,22 @@ describe("event waits (T-10749)", () => {
     expect(sameWaitAgain({ waiting_on: "NSH v0.7.0" }, "NSH v0.7.0")).toBe(false);
   });
 });
+
+test("an owner request done with its own device check followup is held until the check reports", () => {
+  const { holdForVerification } = require("../src/waits");
+  const ok = { status: "done" };
+  const hold = (requires: unknown, meta: Record<string, string> = {}, owner = true, res = ok) => holdForVerification(meta, res, [{ requires }], owner);
+  expect(hold("host:jason-macmini-lb,android")).toBe(true);
+  expect(hold("os:macos")).toBe(true);
+  expect(hold("os:windows|windows-vm")).toBe(true);
+  expect(hold("iOS")).toBe(true);
+  expect(hold("emulator")).toBe(true);
+  // not a device check, malformed, not the owner's, a sub-step, a consolidation, or not done → reported as before
+  expect(hold(undefined)).toBe(false);
+  expect(hold(["os:macos"])).toBe(false);
+  expect(hold("bench")).toBe(false);
+  expect(hold("os:macos", {}, false)).toBe(false);
+  expect(hold("os:macos", { parent: "T-1" })).toBe(false);
+  expect(hold("os:macos", { consolidating: "yes" })).toBe(false);
+  expect(hold("os:macos", {}, true, { status: "failed" })).toBe(false);
+});

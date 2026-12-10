@@ -67,8 +67,15 @@ test("the production gateway 503 is not exhausted API credit", () => {
 test("concurrent quota failures retain one cooldown and notification key", () => {
   const until = new Date(Date.now() + 3600000).toISOString();
   expect(quotaCooldownUntil(until, "usage limit")).toBe(until);
-  expect(quotaCooldownUntil(until, "try again in 2h")).toBe(until);
+  expect(quotaCooldownUntil(until, "try again in 30m")).toBe(until);
+  expect(quotaCooldownUntil(until, "try again in 62m")).toBe(until);
   expect(Date.parse(quotaCooldownUntil("2000-01-01", "usage limit"))).toBeGreaterThan(Date.now());
+});
+
+test("a stated reset past a guessed cooldown replaces the guess", () => {
+  const guess = new Date(Date.now() + 3600000).toISOString();
+  const moved = Date.parse(quotaCooldownUntil(guess, "You've hit your 5-hour limit · try again in 3h 45m"));
+  expect(moved - Date.now()).toBeGreaterThan(3.7 * 3600000);
 });
 
 test("a network Anthropic refuses is neither a login nor a quota problem", () => {
@@ -89,4 +96,8 @@ test("a network Anthropic refuses is neither a login nor a quota problem", () =>
   expect(failureKind("agent returned no result block", out)).toBe("network");
   expect(failureKind("agent returned no result block", "Error: bun: command not found")).toBe("tooling");
   expect(failureKind("the branch does not build", "tsc: 4 errors")).toBe("task");
+  // a gateway 5xx is an outage upstream, not this machine's tooling: retry without a medic
+  const gw = "API Error: 503 No available accounts: no available accounts (request id: x). This is a server-side issue, usually temporary — try again in a moment.";
+  expect(failureKind("agent returned no result block", gw)).toBe("gateway");
+  expect(failureKind("agent returned no result block", "API Error: 529 overloaded")).toBe("tooling"); // quota wall: handled by failover
 });

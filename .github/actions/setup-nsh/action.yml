@@ -6,7 +6,8 @@ description: >
   and nsh-extra comes from the same nsh commit as the CLI.
 inputs:
   ref:
-    description: The longbridge/nsh commit to build, or `nightly` for the commit of the current NSH nightly release
+    description: >
+      A longbridge/nsh release tag (`nightly`, `v0.9.0`, ...) to use its prebuilt CLI and runtimes, or a commit to build
     required: true
   target:
     description: linux, windows, macos, ios, android or web
@@ -14,19 +15,26 @@ inputs:
 runs:
   using: composite
   steps:
-    # `nightly` pins the run to the commit the NSH nightly release was built from, so the prebuilt CLI and runtimes
-    # below always match and packaging skips the Rust build.
+    # A release tag (`nightly` or `vX.Y.Z`) pins the run to the commit that release was built from, so the prebuilt
+    # CLI and runtimes below always match and packaging skips the Rust build.
     - id: ref
       shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
         REF: ${{ inputs.ref }}
       run: |
+        release=""
         if [ "$REF" = nightly ]; then
+          release=nightly
           REF="$(gh release view nightly -R longbridge/nsh --json targetCommitish -q .targetCommitish)"
-          echo "NSH nightly is $REF"
+        elif gh release view "$REF" -R longbridge/nsh --json tagName > /dev/null 2>&1; then
+          release="$REF"
+          REF="$(git ls-remote https://github.com/longbridge/nsh "refs/tags/$REF^{}" "refs/tags/$REF" | sort -k2 -r | head -1 | cut -f1)"
+          [ -n "$REF" ] || { echo "::error::no commit for NSH tag $release"; exit 1; }
         fi
+        [ -z "$release" ] || echo "NSH $release is $REF"
         echo "sha=$REF" >> "$GITHUB_OUTPUT"
+        echo "release=$release" >> "$GITHUB_OUTPUT"
     # The linked SDK controls UIKit's appearance. Include the toolchain in the
     # cache key so upgrading Xcode cannot silently reuse an old native runtime.
     - id: apple-sdk
@@ -68,7 +76,7 @@ runs:
         fi
         test -f "$ANDROID_HOME/platforms/android-35/android.jar"
 
-    # Use the prebuilt NSH nightly when it is exactly the pinned commit: it has the CLI and every runtime in the
+    # Use the prebuilt NSH release when it is exactly the pinned commit: it has the CLI and every runtime in the
     # release layout, so packaging skips the Rust build, Intel macOS and iOS included. The Linux runtime is still
     # built here because the nightly's links WebKitGTK and noop's is built without it. An iOS runtime linked with an
     # SDK older than 27 falls back to a source build.
@@ -78,18 +86,18 @@ runs:
       env:
         GH_TOKEN: ${{ github.token }}
         REF: ${{ steps.ref.outputs.sha }}
+        RELEASE: ${{ steps.ref.outputs.release }}
         TARGET: ${{ inputs.target }}
       run: |
-        commit="$(gh release view nightly -R longbridge/nsh --json targetCommitish -q .targetCommitish || true)"
-        if [ "$commit" != "$REF" ]; then
-          echo "NSH nightly is $commit, not $REF: building from source"
+        if [ -z "$RELEASE" ]; then
+          echo "$REF is not an NSH release: building from source"
           exit 0
         fi
         case "$RUNNER_OS-$RUNNER_ARCH" in
           Linux-X64) asset=nsh-linux-x86_64.tar.gz ;;
           macOS-ARM64) asset=nsh-macos-arm64.tar.gz ;;
           Windows-X64) asset=nsh-windows-x86_64.zip ;;
-          *) echo "No NSH nightly for $RUNNER_OS-$RUNNER_ARCH: building from source"; exit 0 ;;
+          *) echo "No NSH $RELEASE for $RUNNER_OS-$RUNNER_ARCH: building from source"; exit 0 ;;
         esac
         assets=("$asset")
         [ "$TARGET" != ios ] || assets+=(nsh-ios-macos-arm64.tar.gz)
@@ -97,7 +105,7 @@ runs:
         rm -rf "$tmp" && mkdir -p "$tmp"
         mkdir -p "$tmp/x"
         for a in "${assets[@]}"; do
-          gh release download nightly -R longbridge/nsh -p "$a" -p "$a.sha256" -D "$tmp"
+          gh release download "$RELEASE" -R longbridge/nsh -p "$a" -p "$a.sha256" -D "$tmp"
           (cd "$tmp" && sha256sum -c "$a.sha256" 2>/dev/null || shasum -a 256 -c "$a.sha256")
           case "$a" in
             *.zip) unzip -q -o "$tmp/$a" -d "$tmp/x" ;;
@@ -105,7 +113,7 @@ runs:
           esac
         done
         if [ "$TARGET" = ios ] && ! bash "$GITHUB_WORKSPACE/scripts/check-ios-sdk.sh" "$tmp/x/nsh/runtime/ios/iphoneos/nsh-ios-app"; then
-          echo "NSH nightly iOS runtime is linked with an older SDK: building from source"
+          echo "NSH $RELEASE iOS runtime is linked with an older SDK: building from source"
           exit 0
         fi
         rm -rf "$HOME/.nsh-dist" && mkdir -p "$HOME/.nsh-dist"

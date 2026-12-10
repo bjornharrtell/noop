@@ -55,14 +55,30 @@ export type Transport = ((path: string, init?: { method?: string; body?: unknown
 let transport: Transport | null | undefined;
 export function setTransport(t: Transport | null) { transport = t; }
 
+/** How far the server's clock is ahead of this machine's (ms), from the Date header of the last reply; 0 until one
+ *  arrives. A machine whose clock is hours off (a dual-boot PC whose Windows reads the hardware clock as local time)
+ *  stamped heartbeats hours in the past, so every other machine counted it offline while it ran fine (T-12561). */
+let skewMs = 0;
+export const clockSkewMs = () => skewMs;
+/** Record the server's clock from a reply. The header has 1s resolution and the round trip adds its own delay,
+ *  so small differences are noise and stay 0. */
+export function noteServerDate(date: string | null | undefined, sentAt: number, receivedAt: number) {
+  const server = date ? Date.parse(date) : NaN;
+  if (!Number.isFinite(server)) return;
+  const d = server - (sentAt + receivedAt) / 2;
+  skewMs = Math.abs(d) < 60_000 ? 0 : d;
+}
+
 function httpTransport(url: string, token: string): Transport {
   const base = url.replace(/\/$/, "");
   return async (path, init = {}) => {
     try {
+      const sentAt = Date.now();
       const r = await fetch(base + path, {
         method: init.method ?? "GET", body: init.body === undefined ? undefined : JSON.stringify(init.body),
         headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", "X-Noop-Host": process.env.HUB_HOST || machineName() }, signal: AbortSignal.timeout(60_000),
       });
+      noteServerDate(r.headers.get("date"), sentAt, Date.now());
       return { status: r.status, json: await r.json().catch(() => ({})) };
     } catch { return null; }
   };
@@ -125,10 +141,11 @@ export async function syncMode(): Promise<"remote" | "local"> { return (await ge
 
 // ------------------------------------------------------------------ pacing (Cloudflare free plan: cloud/src/budget.ts)
 /** Clock and intervals, replaceable in tests. pullMinMs: a pull this soon after the last one is skipped (commits still
- *  detect races through compare-and-swap). lazyPushMs: changes only to journals/heartbeats wait this long, or ride along
- *  with the next real change. */
+ *  detect races through compare-and-swap). lazyPushMs: journals/heartbeats go up at most this often (see pushable). */
 export const syncTiming = { now: () => Date.now(), pullMinMs: PULL_MIN_MS, lazyPushMs: LAZY_PUSH_MS };
 const lastPull = new Map<string, number>(), lastPush = new Map<string, number>(); // per mirror (tests switch between hosts)
+// when journals/heartbeats last went up, and when a commit with them was last tried (a 429 counts), per mirror
+const lastPeriodic = new Map<string, number>(), lastPeriodicTry = new Map<string, number>();
 
 // ------------------------------------------------------------------ state
 type Entry = { v: number; h: string; m: number; s: number };
@@ -414,10 +431,29 @@ function recordCommitted(st: State, changes: Change[], files: { path: string; ve
   }
 }
 
+/** Journals and heartbeats: rewritten every tick, only their latest state matters. */
+const periodic = (p: string) => p.startsWith("journal/") || p.startsWith("fleet/hosts/");
+
+/** What a commit sends now. Journals and heartbeats go up at most once per lazyPushMs, each time as their latest
+ *  state; until then they stay local even when a task change is sent, which used to carry every pending heartbeat
+ *  and journal along with it (each one a file row plus its index rows on the Durable Object). Other latest-only files
+ *  (fleet/update.json, memory/lessons.md, …) still ride along with real changes and wait lazyPushMs when alone.
+ *  force sends everything. */
+function pushable(changes: Change[], force?: boolean): Change[] {
+  if (force) return changes;
+  const now = syncTiming.now(), quiet = (at?: number) => now - (at ?? -Infinity) < syncTiming.lazyPushMs;
+  // Due ones ride with a real change; alone they go once per interval. A Worker shedding load refuses latest-only
+  // commits (429), so after a refused try they wait for the next real change instead of another refused request.
+  const real = changes.some((c) => !latestOnly(c.path));
+  const due = !quiet(lastPeriodic.get(HOME())) && (real || !quiet(lastPeriodicTry.get(HOME())));
+  const send = due ? changes : changes.filter((c) => !periodic(c.path));
+  return send.every((c) => latestOnly(c.path)) && !send.some((c) => periodic(c.path)) && quiet(lastPush.get(HOME())) ? [] : send;
+}
+
 const wire = (c: Change[]) => c.map(({ _bytes, _hash, ...w }) => w);
 
-/** Commit all local changes. true = pushed (or nothing to do / local mode / only journals and heartbeats changed,
- *  which wait for the next real change or LAZY_PUSH_MS); false = lost a race or offline. force: push those too. */
+/** Commit all local changes. true = pushed (or nothing to do / local mode / only changes that wait, see pushable:
+ *  journals and heartbeats go up once per LAZY_PUSH_MS); false = lost a race or offline. force: push those too. */
 export async function commitPush(msg: string, opts: { force?: boolean } = {}): Promise<boolean> {
   const t = await getTransport();
   if (!t) return true;
@@ -426,12 +462,17 @@ export async function commitPush(msg: string, opts: { force?: boolean } = {}): P
     for (let attempt = 0; attempt < 4; attempt++) {
       const changes = scan(st);
       if (!changes.length) { saveState(st); return true; }
-      const lazy = changes.every((c) => latestOnly(c.path));
-      if (lazy && !opts.force && syncTiming.now() - (lastPush.get(HOME()) ?? -Infinity) < syncTiming.lazyPushMs) { saveState(st); return true; }
-      const r = await t("/api/files/commit", { method: "POST", body: { msg, changes: wire(changes) } });
+      const send = pushable(changes, opts.force);
+      if (!send.length) { saveState(st); return true; } // the rest waits locally, see pushable
+      const r = await t("/api/files/commit", { method: "POST", body: { msg, changes: wire(send) } });
       if (!r) { saveState(st); return false; } // offline: changes stay pending locally
-      if (r.status === 429) { lastPush.set(HOME(), syncTiming.now()); saveState(st); return false; } // over the Worker's budget: later
-      if (r.status === 200) { recordCommitted(st, changes, r.json.files); lastPush.set(HOME(), syncTiming.now()); saveState(st); return true; }
+      const pushed = (ok: boolean) => {
+        const at = syncTiming.now();
+        lastPush.set(HOME(), at);
+        if (send.some((c) => periodic(c.path))) { lastPeriodicTry.set(HOME(), at); if (ok) lastPeriodic.set(HOME(), at); }
+      };
+      if (r.status === 429) { pushed(false); saveState(st); return false; } // over the Worker's budget: later
+      if (r.status === 200) { recordCommitted(st, send, r.json.files); pushed(true); saveState(st); return true; }
       if (r.status !== 409) { console.error(`sync: commit rejected ${r.status}: ${JSON.stringify(r.json).slice(0, 300)}`); saveState(st); return false; }
       const conflicts: string[] = r.json.conflicts ?? [];
       const { ok, lost, seen } = await _pull(st, t);

@@ -1,7 +1,7 @@
 import { afterAll, expect, test } from "bun:test";
 import { rmSync } from "node:fs";
 import { DATA, P, writeDoc } from "../src/core";
-import { channelPrompt, channels, createChannel, resolveChannels, updateChannel } from "../src/channels";
+import { channelPrompt, channels, createChannel, resolveChannels, taskChannels, updateChannel } from "../src/channels";
 import { context, localStore } from "../src/brain";
 import { channelsView, slugify, writeOp } from "../cloud/src/tools";
 
@@ -93,4 +93,12 @@ test("brain context: a message said in a channel names the channel and its goal"
   const c = context(store(), { text: "进度？", channel: { slug: "nsh-i18n", name: "NSH i18n", goal: "translations" } });
   expect(c).toContain("inside the channel #NSH i18n");
   expect(c).toContain("goal: translations");
+});
+
+test("the standing Slack task never gets a channel from the planner or its result", () => {
+  reset();
+  createChannel("own-prs-ci", "keep PRs green");
+  createChannel("NSH releases", "nsh releases");
+  expect(taskChannels({ source: "routine:slack-watch", channels: "own-prs-ci" }, ["own-prs-ci", "nsh-releases"])).toBe("");
+  expect(taskChannels({ source: "owner@chat", channels: "own-prs-ci" }, ["nsh-releases"])).toBe("own-prs-ci,nsh-releases");
 });

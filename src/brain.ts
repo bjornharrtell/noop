@@ -8,19 +8,20 @@
 // owner messages reach this daemon over the existing owner→fleet inbox (long-polled, so within milliseconds), and the
 // reply goes back as a normal feed event.
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { type Account, accountEnv, accounts, claudeAuthArgs, classify, reportFailure, usable } from "./accounts";
+import { type Account, accountEnv, accounts, claudeAuthArgs, classify, reportFailure, sharedKeyId, usable } from "./accounts";
+import { sharedSecrets } from "./secrets";
 import { channelPrompt } from "./channels";
 import { homedir } from "node:os";
 import { join, relative } from "node:path";
 import { DATA, HOME_DIR, L, P, loadConfig, _commitPush, _pull, journal, localTimeZone, locked, now, readDoc, today, writeDoc } from "./core";
-import { type Ev, type FileRow, type ToolStore, type WriteOp, isWrite, listDecisions, listRoutines, listTasks, similarOpenTasks, editMemoryEntry, runTool, toolsFor, writeOp } from "../cloud/src/tools";
+import { type Ev, type FileRow, type ToolStore, type WriteOp, isWrite, listDecisions, parseDoc, listRoutines, listTasks, similarOpenTasks, editMemoryEntry, TASK_DIRS, runTool, toolsFor, writeOp } from "../cloud/src/tools";
 
 // ---------------------------------------------------------------- the local tool store (the data repo on this machine)
 
 /** What the daemon does for each write; injected so tests (and the cloud) can stand in. */
 export type Acts = { [K in WriteOp["tool"]]?: (op: Extract<WriteOp, { tool: K }>) => Promise<Record<string, unknown>> };
 
-export function localStore(o: { acts: Acts; status: () => any; feed: () => { ts: string; [k: string]: any }[]; root?: string }): ToolStore {
+export function localStore(o: { acts: Acts; status: () => any; feed: () => { ts: string; [k: string]: any }[]; root?: string; github?: ToolStore["github"] }): ToolStore {
   const root = o.root ?? DATA;
   const row = (abs: string): FileRow => ({ path: relative(root, abs).replaceAll("\\", "/"), text: readFileSync(abs, "utf8"), updated: statSync(abs).mtime.toISOString() });
   const walk = (dir: string): string[] => {
@@ -34,12 +35,47 @@ export function localStore(o: { acts: Acts; status: () => any; feed: () => { ts:
     status: o.status,
     events: (after, limit) => o.feed().map((ev, i) => ({ seq: i + 1, ev: ev as Ev })).filter((r) => r.seq > after).slice(0, limit),
     lastSeq: () => o.feed().length,
+    github: o.github,
     act: async (op) => {
       const fn = o.acts[op.tool] as ((op: WriteOp) => Promise<Record<string, unknown>>) | undefined;
       if (!fn) throw new Error(`${op.tool} is not available here`);
       return fn(op);
     },
   };
+}
+
+/** Live state of a PR (or, failing that, an issue) through `gh`, trimmed to what a status answer needs. */
+export async function githubItem(repo: string, number: number, run = ghJson): Promise<Record<string, unknown>> {
+  const pr = await run(["pr", "view", String(number), "-R", repo, "--json",
+    "title,state,isDraft,mergedAt,closedAt,author,reviewDecision,mergeable,headRefOid,updatedAt,statusCheckRollup,latestReviews,comments,commits"]);
+  if (pr) {
+    const checks = (pr.statusCheckRollup ?? []) as any[];
+    const count = (f: (c: any) => boolean) => checks.filter(f).length;
+    return {
+      kind: "pr", repo, number, title: pr.title, state: pr.state, draft: pr.isDraft, merged_at: pr.mergedAt, closed_at: pr.closedAt,
+      author: pr.author?.login, review_decision: pr.reviewDecision, mergeable: pr.mergeable, head: String(pr.headRefOid ?? "").slice(0, 7), updated_at: pr.updatedAt,
+      checks: { total: checks.length, failed: count((c) => /FAILURE|ERROR|TIMED_OUT/.test(c.conclusion ?? c.state ?? "")), pending: count((c) => !c.conclusion && c.status && c.status !== "COMPLETED") },
+      reviews: (pr.latestReviews ?? []).map((r: any) => ({ by: r.author?.login, state: r.state, at: r.submittedAt })),
+      last_commit_at: (pr.commits ?? []).at(-1)?.committedDate,
+      last_comments: (pr.comments ?? []).slice(-2).map((c: any) => ({ by: c.author?.login, at: c.createdAt, text: String(c.body ?? "").slice(0, 400) })),
+    };
+  }
+  const is = await run(["issue", "view", String(number), "-R", repo, "--json", "title,state,closedAt,author,updatedAt,comments"]);
+  if (!is) throw new Error(`${repo}#${number} not found or gh unavailable`);
+  return {
+    kind: "issue", repo, number, title: is.title, state: is.state, closed_at: is.closedAt, author: is.author?.login, updated_at: is.updatedAt,
+    last_comments: (is.comments ?? []).slice(-2).map((c: any) => ({ by: c.author?.login, at: c.createdAt, text: String(c.body ?? "").slice(0, 400) })),
+  };
+}
+
+async function ghJson(args: string[]): Promise<any | null> {
+  try {
+    const p = Bun.spawn(["gh", ...args], { stdout: "pipe", stderr: "pipe" });
+    const timer = setTimeout(() => p.kill(), 20_000);
+    const out = await new Response(p.stdout).text();
+    clearTimeout(timer);
+    return (await p.exited) === 0 ? JSON.parse(out) : null;
+  } catch { return null; }
 }
 
 /** A task is one conversation: the owner's message on a finished task puts it back in the queue, same id, its runs as context. */
@@ -77,6 +113,17 @@ export function dataActs(host: string, io = { pull: _pull, push: _commitPush }):
       journal(host, `↕️ ${op.id} priority → ${op.priority} (owner chat)`);
       await push(`[${host}] priority ${op.id} ${op.priority}`);
       return { ok: true, id: op.id, priority: op.priority };
+    }),
+    rename_task: (op) => locked(async () => {
+      await pull();
+      const f = findTask(op.id, TASK_DIRS);
+      if (!f) return { ok: false, error: `task ${op.id} not found` };
+      const { meta, body } = readDoc(f);
+      if (meta.title === op.title) return { ok: true, id: op.id, title: op.title };
+      writeDoc(f, { ...meta, title: op.title }, body);
+      journal(host, `✏️ ${op.id} renamed: ${op.title}`);
+      await push(`[${host}] rename ${op.id}`);
+      return { ok: true, id: op.id, title: op.title };
     }),
     reassign_task: (op) => locked(async () => {
       await pull();
@@ -183,7 +230,8 @@ export class ClaudeModel implements Model {
     return accounts(loadConfig(), "claude").filter(usable);
   }
   private process(a: Account) {
-    const key = `${a.name}:${a.auth ?? "default"}`;
+    // The shared token is part of the key: a process spawned with an old (or no) token keeps that env for good.
+    const key = `${a.name}:${a.auth ?? "default"}:${sharedKeyId(a)}`;
     let model = this.processes.get(key);
     if (!model) {
       model = new ClaudeProcessModel(this.model, this.cli, this.timeoutMs, a);
@@ -191,9 +239,14 @@ export class ClaudeModel implements Model {
     }
     return model;
   }
-  warm(system: string) { const a = this.candidates()[0]; if (a) this.process(a).warm(system); }
+  // Shared keys (Settings → Keys) come from the Worker: a process spawned before they arrive runs without the
+  // setup-token, fails "Not logged in", and parks the subscription as if the shared token were rejected.
+  warm(system: string) {
+    void sharedSecrets(loadConfig()).catch(() => {}).then(() => { const a = this.candidates()[0]; if (a) this.process(a).warm(system); });
+  }
   async open(system: string) {
     const cfg = loadConfig();
+    await sharedSecrets(cfg).catch(() => {});
     const models: Model[] = this.candidates().map((a) => ({ open: async (prompt: string) => {
       const session = await this.process(a).open(prompt);
       return {
@@ -255,8 +308,11 @@ You act through tools. Each turn, answer with exactly ONE JSON object and nothin
 
 How to decide:
 - Chit-chat, thanks, a quick question you can answer from the context below: just reply (no calls).
-- A status question (${L(`"how is X going", "what is running"`, `"X 怎么样了", "现在在跑什么"`)}): answer from the context if it is there; otherwise call read tools with
-  reply "" — you get their results next turn and answer then.
+- A status question (${L(`"how is X going", "what is running", "what state is PR #N in"`, `"X 怎么样了", "现在在跑什么", "#N 什么状态了"`)}): answer from the context if it is there; otherwise call read tools with
+  reply "" — you get their results next turn and answer then. A PR or issue: always github_status (plus search_journal
+  for the fleet's part) before answering; never create a task just to look up a state you can read yourself.
+  Answer with the state itself (merged/open, waiting on whom, what blocks it). Never talk about your own lookup:
+  no ${L(`"Noop has no record of …", "all I know is …", "I sent someone to check"`, `"Noop 里没有…的记录", "我只知道…", "已派人去查"`)}. If the tools really return nothing, say so in one sentence.
 - Real work (code, PR review, release prep, investigation, anything that takes more than a minute): create_task with a
   clear title and the owner's request in details (quote it; add the context that the agent needs, e.g. which PR/repo,
   and "follows" when it continues or corrects a task from the channel). Agents do the work; you never claim to do it.
@@ -273,7 +329,7 @@ How to decide:
 - A memory is wrong, outdated or should go (${L(`"delete that one", "that is wrong"`, `"删掉那条", "记错了"`)}): find it with read_memory (query), then edit_memory; only when the
   owner asks. Without text it deletes the entry.
 - Answering or changing the answer to a decision card: answer_decision. Stop/drop a task only when clearly asked: cancel_task.
-  Priority / who does it: set_priority / reassign_task.
+  Priority / who does it: set_priority / reassign_task. A task's title (${L(`"rename it", "drop X from the title"`, `"改个标题", "标题不要有 X"`)}): rename_task.
 - Merging, releases, deploys, settings, money, messages to people: you cannot; create_task and the agent asks the owner
   with a decision card.
 
@@ -336,9 +392,22 @@ export function context(st: ToolStore, m: BrainIn): string {
     ids.length ? `Tasks mentioned in the channel: ${ids.join(", ")}` : "",
     `The channel just before (oldest first):\n${(m.chat ?? []).join("\n") || "(empty)"}`,
     m.channel ? `The owner wrote this inside the channel #${m.channel.name} (\`${m.channel.slug}\`), goal: ${m.channel.goal || "(none)"}. Read it in that context; the conversation above is this channel's. Your reply and any task you create belong to this channel (it is added to the task's channels automatically).` : "",
-    m.replyTo ? `The owner wrote this as a reply to the team's message about ${m.replyTo}.` : "",
+    m.replyTo ? replyNote(st, m.replyTo) : "",
     `The owner's message:\n${m.text.slice(0, 4000)}`,
   ].filter(Boolean).join("\n\n");
+}
+
+/** What the owner replied to. A decision card that is already answered is not being answered again: the message is a
+ *  new request or a correction about that card's work, and the brain must act on it (it used to vanish, T-12417). */
+function replyNote(st: ToolStore, ref: string): string {
+  const card = /^D-/.test(ref) ? (st.read(`decisions/closed/${ref}.md`) ?? st.read(`decisions/open/${ref}.md`)) : null;
+  if (!card) return `The owner wrote this as a reply to the team's message about ${ref}.`;
+  const meta = parseDoc(card.text).meta;
+  if (!meta.answer) return `The owner wrote this as a reply to decision card ${ref} (task ${meta.task ?? "?"}: "${meta.question ?? ""}").`;
+  return `The owner wrote this as a reply to decision card ${ref} (task ${meta.task ?? "?"}: "${meta.question ?? ""}"), which was ` +
+    `already answered (${meta.answer}). It is not a new answer to that card. If it corrects or continues that task's work, ` +
+    `amend_task ${meta.task ?? "it"}; if it is about something else (the owner may have replied on the wrong card), create_task. ` +
+    `Never leave it without a task or a reply.`;
 }
 
 /** `{"calls": [...], "reply": "..."}` from the model's text (tolerates a code fence or prose around it). */
@@ -420,6 +489,11 @@ export function duplicate(st: ToolStore, op: WriteOp): string | undefined {
     `Only if it is clearly separate work, call create_task again with new_work: true.`;
 }
 
+/** A bare acknowledgement the brain may leave without a reply or a task. Anything else that ends with neither is a
+ *  lost request (T-12417), so the daemon hands it to the lead instead. */
+export const isAck = (text: string) =>
+  /^(ok|okay|k|thx|thanks|thank you|got it|cool|nice|好|好的|好滴|嗯|嗯嗯|哦|行|可以|收到|知道了|谢谢|多谢|辛苦了?|👍|🙏)?[\s!！。.~～,，]*$/i.test(text.trim());
+
 /** Latency log (one JSON line per message): ~/.noop/brain.jsonl, local to this machine. */
 /** The chat model cannot answer (CLI missing or logged out, quota, timeout), so nothing can tell what a message is about.
  *  It is not guessed from recency ("the task the team spoke about last"): that silently reopened finished cards the message
@@ -432,10 +506,12 @@ export async function routeWithoutModel(st: ToolStore, o: { text: string; reply?
     const r = await st.act({ tool: "amend_task", id: o.reply, text: o.text });
     if (r.ok) return { ok: true, id: o.reply, amended: true, why, note: L(`The chat assistant is unavailable right now, so I added this to ${o.reply}.`, `聊天助手暂时不可用，已把这句话追加到 ${o.reply}。`) };
   }
-  const details = `The chat assistant was unavailable (${why}), so nothing triaged this message. Read the channel before it: if it continues an existing task, answer there; otherwise handle it as a new request.`;
+  const silent = /no answer/.test(why); // the model answered, but with neither a reply nor any work
+  const details = `${silent ? "The chat assistant ended without a reply or a task" : `The chat assistant was unavailable (${why})`}, so nothing triaged this message. Read the channel before it: if it continues an existing task, answer there; otherwise handle it as a new request.`;
   const r = await st.act({ tool: "create_task", title: o.text.split("\n")[0].slice(0, 80), details });
   const id = typeof r.id === "string" ? r.id : undefined;
   if (!r.ok) return { ok: false, amended: false, why, note: L("The chat assistant is unavailable and this message could not be saved as a task; please send it again.", "聊天助手暂时不可用，这句话没能保存成任务，请再发一次。") };
+  if (silent) return { ok: true, id, amended: false, why, note: L(`The chat assistant did not act on this, so I handed it to the lead as ${id}.`, `聊天助手没有处理这句话，已交总负责人 ${id}。`) };
   return { ok: true, id, amended: false, why, note: L(`The chat assistant is unavailable right now, so I handed this to the lead as ${id}.`, `聊天助手暂时不可用，已交总负责人 ${id}。`) };
 }
 

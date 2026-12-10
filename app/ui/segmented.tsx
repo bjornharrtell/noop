@@ -1,6 +1,6 @@
 import { platform, Text } from "nsh";
 import { Tab, Tabs } from "nsh/base";
-import { colors, finish } from "./theme";
+import { colors, finish, isDark } from "./theme";
 
 /**
  * Segments with a raised thumb that springs to the selected one (`count`
@@ -27,6 +27,8 @@ export function Segmented<T extends string>(props: {
   // The track's padding: the thumb sits inside it.
   const inset = 2;
   const height = pointer ? (props.size === "small" ? 26 : 30) : props.size === "small" ? 32 : 36;
+  const corner = pointer ? 6 : 7;
+  const thumb = () => (isDark() ? colors.raised : colors.surface);
   return (
     <Tabs
       style={{
@@ -36,10 +38,23 @@ export function Segmented<T extends string>(props: {
         padding: inset,
         borderRadius: pointer ? 9 : 10,
         borderCurve: "continuous",
-        backgroundColor: colors.track,
+        // Sunk in both appearances: in dark the switch's track is lighter
+        // than a card, which would hide the thumb.
+        backgroundColor: isDark() ? colors.inset : colors.track,
         boxShadow: finish.track.boxShadow,
         borderWidth: 1,
         borderColor: finish.track.borderColor,
+      }}
+      // The thumb: a raised pill on the selected segment, standing off the track.
+      indicatorStyle={{
+        top: inset,
+        bottom: inset,
+        borderRadius: corner,
+        borderCurve: "continuous",
+        borderWidth: 1,
+        backgroundColor: thumb(),
+        borderColor: isDark() ? "rgba(0,0,0,0.5)" : "#c1c2c4",
+        boxShadow: isDark() ? "inset 0 1px 0 rgba(255,255,255,0.08), 0 1px 1px rgba(0,0,0,0.3)" : "0 1px 2px rgba(10,15,25,0.10), 0 1px 0 rgba(10,15,25,0.04)",
       }}
     >
       <Each of={props.options}>

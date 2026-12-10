@@ -57,6 +57,17 @@ Mac under `~/.appstoreconnect/` (mode 700/600). `source ~/.appstoreconnect/noop.
 key (`NSH_APP_STORE_*`, a team key: it needs the issuer ID, which that file holds), the signing identity
 (`NOOP_STORE_SIGN_IDENTITY`) and the App Store profile (`NOOP_STORE_PROFILE`). Never commit these values.
 
+Steps 2 to 5 are `scripts/release-ios-app-store.sh vX.Y.Z -- --submit` (verified with 1.1.5, build 157, on 2026-12-02):
+it takes the IPA from the tag's Release run as soon as `package (ios, store)` finishes, signs it as below, checks it and
+publishes it from a Store-channel copy of the tag. Its sibling `scripts/release-mac-app-store.sh vX.Y.Z -- --submit`
+packages, signs and publishes the Mac App Store build on this Mac (`NOOP_MAS_SIGN="$NOOP_STORE_SIGN_IDENTITY"`,
+`NOOP_MAS_INSTALLER_SIGN="$NOOP_MAS_INSTALLER_IDENTITY"`); a build number can go to App Store Connect only once, so a
+second Mac upload of a version takes the next one. Both publish the tag's `store/`, or `NOOP_STORE=<dir>` in its place
+when the listing changed after tagging; Mac screenshots are `store/en-US/screenshots/desktop/` (2560×1600, taken from
+the demo with `app.screenshot` in `nsh test --target macos`). Run them with `/usr/bin` first on `PATH`: Homebrew's
+Python `xattr` does not take the `-r` that packaging uses. Write the release's notes into a draft GitHub release
+(`gh release create vX.Y.Z --draft --notes-file …`) before tagging: the in-app update window shows them.
+
 1. Release from CI, not from a local NSH. The release workflow pins `NSH_REF`; the locally installed nightly CLI can be
    ahead of it (on 2026-11-24 it had already moved `Speech` out of `nsh`, so a local `nsh package` failed). Tag
    `origin/main` as `vX.Y.Z` and push the tag; that release run's number is the build number of every client, higher
@@ -114,4 +125,5 @@ key (`NSH_APP_STORE_*`, a team key: it needs the issuer ID, which that file hold
   package) is made in Partner Center by hand; later releases go through `nsh publish windows <msix>` with an Azure AD
   app associated with Partner Center (`NSH_MS_TENANT_ID`, `NSH_MS_CLIENT_ID`, `NSH_MS_CLIENT_SECRET`, kept outside
   the repository).
-- macOS: NSH has no Mac App Store upload; macOS ships as the signed, notarized direct download.
+- macOS: the Mac App Store build is `scripts/release-mac-app-store.sh` (above), in the same App Store Connect app
+  as iOS; the signed, notarized direct download ships from the Release run.

@@ -1,5 +1,5 @@
 import { beforeEach, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DATA, HOME_DIR, P, list, readDoc } from "../src/core";
@@ -73,6 +73,24 @@ test("compaction is queued once: not while one is open, and not again within a d
   rmSync(tasks()[0]);
   expect(maybeCompactMemory("test", build, now + 3_600_000)).toBeNull(); // done, but within the cooldown
   expect(maybeCompactMemory("test", build, now + 25 * 3_600_000)).toBeTruthy();
+});
+
+test("a compaction still waiting for approval is retired once every file fits again", () => {
+  const big = buildRules(hub({ "memory/taste.md": "t".repeat(FILE_BUDGET + 10) }));
+  const now = Date.now();
+  const id = maybeCompactMemory("test", big, now)!;
+  expect(id).toBeTruthy();
+  // at onboarding it waits in tasks/proposed for the owner (this test config has no gate, so put it there)
+  const proposed = P("tasks", "proposed", `${id}.md`);
+  const inbox = P("tasks", "inbox", `${id}.md`);
+  if (existsSync(inbox)) renameSync(inbox, proposed);
+  expect(maybeCompactMemory("test", big, now + 1000)).toBeNull(); // still over budget: it stays
+  expect(existsSync(proposed)).toBe(true);
+  expect(maybeCompactMemory("test", buildRules(hub({ "memory/taste.md": "short" })), now + 2000)).toBeNull();
+  expect(existsSync(proposed)).toBe(false);
+  const { meta } = readDoc(P("tasks", "rejected", `${id}.md`));
+  expect(meta.approval).toBe("superseded:resolved");
+  expect(meta.kind).toBe("memory-compact");
 });
 
 test("nothing is queued while every file fits", () => {

@@ -366,7 +366,7 @@ export class Mcp {
             // Same feature set in every supported version. Tools are fixed (listChanged false); the resource list follows open tasks/decisions.
             capabilities: { tools: { listChanged: false }, resources: { subscribe: true, listChanged: true }, logging: {} },
             instructions: "noop is the owner's AI agent fleet. Read state with get_status / list_tasks / list_decisions / get_feed. "
-              + "Talk to the fleet with send_message, hand it work with create_task, adjust work with amend_task / set_priority / reassign_task / cancel_task, "
+              + "Talk to the fleet with send_message, hand it work with create_task, adjust work with amend_task / rename_task / set_priority / reassign_task / cancel_task, "
               + "answer decision cards with answer_decision, write durable memory with remember, correct or delete it with edit_memory (read it with read_memory). "
               + "Live events arrive as notifications/message on the GET stream (resumable with Last-Event-ID); without notifications, poll with wait_for_events." });
         }

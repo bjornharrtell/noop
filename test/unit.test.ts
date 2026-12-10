@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { checkpointFallback, checkpointRecoveryBody, due, recordRunLimit, validEvery, waitProgressIsNew } from "../src/cli";
 import { matches, signature, type Cfg } from "../src/core";
 import { dirtyPaths } from "../src/setup";
@@ -249,6 +249,26 @@ test("quota/auth failover: same CLI's other account, then the other CLI, else no
   expect(failoverAccount(solo, { cli: "codex", name: "zz-test-c", dir: "" }, ["codex", "claude"], all)?.cli).toBe("claude");
 });
 
+test("a switched-off account is skipped by every pick and by failover, and comes back when switched on", async () => {
+  const { accounts, allAccounts, failoverAccount, pickAccount } = await import("../src/accounts");
+  const all = () => true;
+  const base = { accounts: [{ cli: "claude", name: "zz-test-a" }, { cli: "claude", name: "zz-test-b" }, { cli: "codex", name: "zz-test-c" }] } as any;
+  const off = { ...base, claude_accounts: { "zz-test-a": { enabled: false } } };
+  expect(accounts(off, "claude").map((a) => a.name)).toEqual(["zz-test-b"]);
+  expect(allAccounts(off, "claude").map((a) => a.name)).toEqual(["zz-test-a", "zz-test-b"]); // still listed on the machine page
+  expect(pickAccount(off, ["claude"])?.name).toBe("zz-test-b");
+  // failover from b never lands on the switched-off a
+  expect(failoverAccount(off, { cli: "claude", name: "zz-test-b", dir: "" }, ["claude"], all)?.cli).toBe("codex");
+  // every Claude account off: the CLI has none, a Claude-only member waits instead of running on one
+  const allOff = { ...base, claude_accounts: { "zz-test-a": { enabled: false }, "zz-test-b": { enabled: false } } };
+  expect(accounts(allOff, "claude")).toEqual([]);
+  expect(pickAccount(allOff, ["claude"])).toBeNull();
+  // Codex keys its switch as "codex.<name>", never a Claude account's same name
+  expect(accounts({ ...base, claude_accounts: { "zz-test-c": { enabled: false } } }, "codex").map((a) => a.name)).toEqual(["zz-test-c"]);
+  expect(accounts({ ...base, claude_accounts: { "codex.zz-test-c": { enabled: false } } }, "codex")).toEqual([]);
+  expect(pickAccount({ ...base, claude_accounts: { "zz-test-a": { enabled: true } } }, ["claude"])?.name).toBe("zz-test-a");
+});
+
 test("classify: OpenAI 'no credits remaining' is a quota wall, so codex work falls back", async () => {
   const { classify } = await import("../src/accounts");
   expect(classify("ERROR: stream disconnected before completion: You have no credits remaining. Add credits to continue using the API at https://platform.openai.com/settings/organization/billing/.")).toBe("quota");
@@ -295,6 +315,32 @@ test("a release whose tests failed here is not installed again until origin move
   writeFileSync(f, "1c6ae5a\n");
   expect(updateRejected("1c6ae5a", f)).toBe(true); // the same bad release is skipped, no reinstall, no medic
   expect(updateRejected("d23c0de", f)).toBe(false); // a newer release is tried again
+});
+
+test("a run refused only on timeouts is the host's load, anything else is the code", async () => {
+  const { rejectionKind } = await import("../src/setup");
+  const out = (...lines: string[]) => lines.join("\n");
+  // 2026-12-02: two timeouts under swap pressure, plus bun's "1 error" for the timed-out test's unfinished afterAll
+  const loaded = out("(fail) a fleet day stays under the free-plan target [1236835.08ms]", "  ^ this test timed out after 1200000ms.", "(fail) a work-limit run hands off [15765.93ms]", "  ^ this test timed out after 15000ms.", " 508 pass", " 2 fail", " 1 error");
+  expect(rejectionKind(0, loaded)).toEqual({ kind: "timeout", failed: 2, timedOut: 2 });
+  // one real assertion beside a timeout: the code is suspect, the medic looks
+  expect(rejectionKind(0, out("(fail) x", "  ^ this test timed out after 5000ms.", "(fail) y", "error: expect(received).toBe(expected)")).kind).toBe("failure");
+  expect(rejectionKind(0, out("(fail) y", "error: expect(received).toBe(expected)")).kind).toBe("failure");
+  expect(rejectionKind(1, loaded).kind).toBe("failure"); // bun install failed: not a load problem
+  expect(rejectionKind(0, "").kind).toBe("failure"); // no test ran at all
+});
+
+test("a release's test suite that never exits is stopped at its deadline, children included", async () => {
+  const { runWithDeadline } = await import("../src/setup");
+  // 2026-12-07: a hung `bun test` held self-update, and with it the heartbeat, for 35 h
+  const started = Date.now();
+  const hung = await runWithDeadline(["sh", "-c", "echo started; sleep 30 & wait"], tmpdir(), 300);
+  expect(hung.timedOut).toBe(true);
+  expect(hung.exitCode).not.toBe(0);
+  expect(hung.stdout).toContain("started");
+  expect(Date.now() - started).toBeLessThan(5_000);
+  const ok = await runWithDeadline(["sh", "-c", "echo done"], tmpdir(), 5_000);
+  expect(ok).toEqual({ exitCode: 0, stdout: "done\n", stderr: "", timedOut: false });
 });
 
 test("a release refused only on timeouts is retried after a cooldown", async () => {
@@ -431,6 +477,30 @@ test("a reply to an agent's message goes to the brain with that task, never as a
   ackInbound(1);
 });
 
+test("words to an answered card reach the brain; the same answer again stays a duplicate (T-12417)", async () => {
+  const { handleOwnerMessage, setOwnerTask, pendingInbound, ackInbound, wordsToAnsweredCard } = await import("../src/server");
+  const { P } = await import("../src/core");
+  const card = P("decisions", "closed", "D-0765.md");
+  mkdirSync(dirname(card), { recursive: true });
+  writeFileSync(card, "---\nid: D-0765\ntask: T-0405\nquestion: NSH #3822 怎么处理？\nanswer: B\n---\n");
+  const calls: [string, string | undefined][] = [];
+  setOwnerTask(async (text, o) => { calls.push([text, o.reply]); });
+  const before = pendingInbound().length;
+  // 2026-12-01 18:28: a request sent as a reply on an answered card was ignored as a duplicate answer, no task, no reply
+  await handleOwnerMessage("我仍为不能接受，快捷键应该始终保持英文，他是一个标识，不需要翻译。", "D-0765");
+  await handleOwnerMessage("D-0765 还有标题也要改");
+  expect(calls).toEqual([["我仍为不能接受，快捷键应该始终保持英文，他是一个标识，不需要翻译。", "D-0765"], ["还有标题也要改", "D-0765"]]);
+  // a second tap on the card (the same letter, any letter, 忽略) is still just an answer, handled as before
+  await handleOwnerMessage("B", "D-0765");
+  await handleOwnerMessage("D-0765 b");
+  expect(calls.length).toBe(2);
+  expect(pendingInbound().length).toBe(before + 2);
+  ackInbound(pendingInbound().length);
+  expect(wordsToAnsweredCard("D-0765", "忽略")).toBe(false);
+  expect(wordsToAnsweredCard("D-0766", "还没同步的卡")).toBe(false); // unknown card: the tick decides
+  rmSync(card);
+});
+
 test("an answer in words to a proposals card goes to the brain; numbers, all and none go straight to the card", async () => {
   const { handleOwnerMessage, setOwnerTask, pendingInbound, ackInbound } = await import("../src/server");
   const calls: string[] = [];
@@ -528,17 +598,14 @@ test("an empty completion (no text, no tool call, exit 0) is retried once instea
 }, 20_000);
 
 test("a run that never reached the API is retried once instead of failing the task", async () => {
-  // A DNS or connection blip makes the CLI exit non-zero after burning no tokens and touching nothing; without a
-  // rerun one blip ends every task running at that moment with no result and wakes the medic.
+  // Workspace routing discovery can fail before the CLI reaches the API, also burning no tokens or touching anything.
   const dir = mkdtempSync(`${tmpdir()}/noop-unreachable-`);
   const mark = `${dir}/ran`;
-  const down = JSON.stringify({ type: "result", is_error: true, api_error: "connection_failed",
-    result: "API Error: Can't reach the API server \u2014 check your internet or DNS (ENOTFOUND)" });
   const block = JSON.stringify({ type: "result", result: '```json\n{"status":"done","summary":"second try"}\n```' });
-  // first spawn: the connection failure and exit 1; second one: the normal result (a marker file carries the state)
+  // first spawn: the routing error on stderr and exit 1; second one: the normal result (a marker file carries the state)
   const script = `const fs = require("node:fs");`
     + `if (fs.existsSync(${JSON.stringify(mark)})) process.stdout.write(${JSON.stringify(`${block}\n`)});`
-    + `else { fs.writeFileSync(${JSON.stringify(mark)}, ""); process.stdout.write(${JSON.stringify(`${down}\n`)}); process.exit(1); }`;
+    + `else { fs.writeFileSync(${JSON.stringify(mark)}, ""); process.stderr.write("Falling back from WebSockets to HTTPS transport. workspace routing discovery failed\\n"); process.exit(1); }`;
   const cfg = { clis: { fake: { command: [process.execPath, "-e", script, "stream-json"] } } } as unknown as Cfg;
   const log = `${dir}/run.log`;
   try {
@@ -831,6 +898,40 @@ test("gate_override relaxes only the approvable gates", () => {
     expect(relaxed).toContain(g);
 });
 
+// Claude Code's Bash rule matching as documented: `cmd:*` at the end is a legacy prefix rule; otherwise every `*` is a
+// wildcard over the rest of the (single, already split) subcommand.
+const ruleHits = (rule: string, command: string) => {
+  const body = rule.match(/^Bash\((.*)\)$/)![1]!;
+  if (body.endsWith(":*") && !body.slice(0, -2).includes("*")) return command.startsWith(body.slice(0, -2));
+  const re = body.split("*").map((p) => p.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*");
+  return new RegExp(`^${re}$`, "s").test(command);
+};
+
+test("every way of pushing to main or master is gated; agent branches and noop push are not", () => {
+  const deny = cliCommand("claude", {} as Cfg);
+  const rules = deny.filter((a) => a.startsWith("Bash("));
+  const gated = (c: string) => rules.some((r) => ruleHits(r, c));
+  for (const c of [
+    "git push origin main", "git push origin master", "git push -u origin main", "git push --set-upstream origin main",
+    "git push origin HEAD:main", "git push origin HEAD:refs/heads/main", "git push origin HEAD:master",
+    "git push origin agent/T-1-x:main", "git push origin +main", "git push origin +HEAD:main", "git push origin :main",
+    "git push origin refs/heads/main", "git push origin main --tags", "git push --force-with-lease origin HEAD:main",
+    "git push upstream main", "git -C /tmp/repo push origin HEAD:main", "git -C /tmp/repo push origin main",
+    "git push origin HEAD:refs/heads/master --no-verify", "git push origin +refs/heads/main", "git push --all origin",
+    "git push --mirror origin", "git push --force origin agent/x", "git push -f origin agent/x",
+  ]) expect([c, gated(c)]).toEqual([c, true]);
+  for (const c of [
+    "git push origin agent/T-J0438-push-gate", "git push -u origin agent/fix-main", "git push origin HEAD:agent/main-docs",
+    "git push origin HEAD:refs/heads/agent/x", "git push origin main-docs", "git -C /tmp/repo push origin agent/x",
+    "git push", "git pull --rebase origin main", "noop push", "noop push --dry-run", "git log origin/main",
+  ]) expect([c, gated(c)]).toEqual([c, false]);
+  // a `*` rule must never end in the legacy `:*`, or Claude Code would read its `*` literally
+  for (const r of rules) expect(r.includes("*") && /:\*\)$/.test(r) && r.slice(0, -3).includes("*")).toBe(false);
+  // an owner decision relaxes them like any other approvable gate
+  const relaxed = cliCommand("claude", {} as Cfg, true).filter((a) => a.startsWith("Bash("));
+  expect(relaxed.some((r) => ruleHits(r, "git push origin HEAD:main"))).toBe(false);
+});
+
 test("a model-emitted followup without a title cannot abort the run", async () => {
   const { asText, newTask, readDoc, P } = await import("../src/core");
   const { followupsOf } = await import("../src/cli");
@@ -852,7 +953,7 @@ test("a followup whose requires is a list or another non-string cannot abort the
   // an agent told "leave requires empty" sent `"requires": []`; `.split` on an array killed the worker three times
   // (each time after a long run, so the whole run was requeued)
   expect(read(newTask("empty list", "", { requires: [] as any })).requires).toBe("");
-  expect(read(newTask("listed", "", { requires: ["os:windows", " cli:claude "] as any })).requires).toBe("os:windows,cli:claude");
+  expect(read(newTask("listed", "", { requires: ["os:macos", " cli:claude "] as any })).requires).toBe("os:macos,cli:claude");
   expect(read(newTask("string still works", "", { requires: "os:macos, host:Mac" })).requires).toBe("os:macos,host:Mac");
   // the other string-typed fields come from the same untrusted JSON
   const odd = read(newTask("odd fields", "", { requires: 7 as any, repo: [] as any, agent: 3 as any, host: ["a"] as any, priority: { p: 1 } as any }));
@@ -889,7 +990,7 @@ test("agent memory over budget moves its oldest entries verbatim to a dated arch
   writeFileSync(f, `# archive-test memory\n\n## standing rule\nkeep me\n- curated rule without a remember() tag (T-1)\n\n${entries.join("\n")}\n`);
   remember("archive-test", ["newest lesson"], "T-9");
   const kept = readFileSync(f, "utf8");
-  expect(Buffer.byteLength(kept)).toBeLessThanOrEqual(AGENT_MEMORY_KEEP);
+  expect(kept.length).toBeLessThanOrEqual(AGENT_MEMORY_KEEP);
   expect(kept).toContain("## standing rule\nkeep me"); // non-entry lines stay
   expect(kept).toContain("- curated rule without a remember() tag (T-1)\n"); // a hand-written rule is not a lesson
   expect(kept).toContain("- newest lesson _(T-9");
@@ -904,8 +1005,29 @@ test("agent memory over budget moves its oldest entries verbatim to a dated arch
   // under budget: untouched
   writeFileSync(f, "# small\n\n- one\n");
   remember("archive-test", ["two"], "T-10");
-  expect(Buffer.byteLength(readFileSync(f, "utf8"))).toBeLessThan(AGENT_MEMORY_BUDGET);
+  expect(readFileSync(f, "utf8").length).toBeLessThan(AGENT_MEMORY_BUDGET);
   expect(readFileSync(f, "utf8")).toContain("- one\n- two");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("CJK memory is measured in characters, the unit of the prompt tail", async () => {
+  const { remember, P } = await import("../src/core");
+  const dir = P("agents", "archive-cjk-test");
+  rmSync(dir, { recursive: true, force: true });
+  mkdirSync(dir, { recursive: true });
+  const f = join(dir, "memory.md");
+  // 250 entries ≈ 6.5k characters but ≈ 11 KB of UTF-8: over a byte budget, under the 8000-character prompt tail
+  const entries = Array.from({ length: 250 }, (_, i) => `- 经验 ${i} ${"字".repeat(6)} _(T-${i})_`);
+  const text = `# archive-cjk-test memory\n\n${entries.join("\n")}\n`;
+  expect(text.length).toBeLessThan(7500);
+  expect(Buffer.byteLength(text)).toBeGreaterThan(9000);
+  writeFileSync(f, text);
+  remember("archive-cjk-test", ["newest"], "T-1");
+  const kept = readFileSync(f, "utf8");
+  expect(kept.length).toBeLessThanOrEqual(8000); // still fits readTail(…, 8000) whole
+  expect(kept).toContain(entries[0]); // nothing moved: the bytes are irrelevant to the prompt
+  expect(kept).toContain("- newest _(T-1");
+  expect(readdirSync(dir).filter((n) => n.startsWith("memory-archive-"))).toHaveLength(0);
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -999,6 +1121,40 @@ test("a long paste uploads as Markdown; other text types stay refused", async ()
   expect(uploadProblem("text/html", 10)?.status).toBe(415);
 });
 
+test("pickTask: an exclusive task starts only on an idle host and, as the top candidate, drains a busy one", async () => {
+  const { pickTask, exclusiveRunning, writeDoc, P, hostName } = await import("../src/core");
+  const cfg = { clis: { default: ["claude", "codex"] } } as any;
+  const at = new Date(Date.now() - 3600_000).toISOString();
+  writeDoc(P("tasks", "inbox", "T-9041.md"), { id: "T-9041", title: "benchmark", agent: "lead", weight: "exclusive", priority: "urgent", planned: at, created: at }, "x");
+  writeDoc(P("tasks", "inbox", "T-9042.md"), { id: "T-9042", title: "other work", agent: "lead", priority: "urgent", planned: at, created: at }, "y");
+  try {
+    if (!Bun.which("claude") && !Bun.which("codex")) return; // no AI CLI here: nothing is pickable
+    expect(pickTask(cfg, 0, true, 0)).toContain("T-9041"); // idle host: the exclusive task starts
+    expect(pickTask(cfg, 0, true, 1)).toBeNull(); // busy host: it waits, and nothing else jumps ahead of it here
+    writeDoc(P("tasks", "inbox", "T-9041.md"), { id: "T-9041", title: "benchmark", agent: "lead", weight: "exclusive", priority: "low", planned: at, created: at }, "x");
+    expect(pickTask(cfg, 0, true, 1)).toContain("T-9042"); // a lower-ranked exclusive task does not hold the queue
+  } finally {
+    rmSync(P("tasks", "inbox", "T-9041.md"), { force: true });
+    rmSync(P("tasks", "inbox", "T-9042.md"), { force: true });
+  }
+  const me = hostName(cfg);
+  writeDoc(P("tasks", "active", "T-9043.md"), { id: "T-9043", title: "benchmark", agent: "lead", weight: "exclusive", claimed_by: me }, "z");
+  try {
+    expect(exclusiveRunning(me)).toBe("T-9043");
+    expect(exclusiveRunning(me, new Set(["T-1"]))).toBeNull(); // only tasks this daemon is running count
+    expect(exclusiveRunning("another-host")).toBeNull();
+  } finally { rmSync(P("tasks", "active", "T-9043.md"), { force: true }); }
+});
+
+test("isExclusive: a task that requires the bench capability is exclusive whatever its weight", async () => {
+  const { isExclusive } = await import("../src/core");
+  expect(isExclusive({ weight: "normal", requires: "bench,gpu" })).toBe(true);
+  expect(isExclusive({ weight: "normal", requires: " gpu , bench" })).toBe(true);
+  expect(isExclusive({ weight: "exclusive", requires: "" })).toBe(true);
+  expect(isExclusive({ weight: "normal", requires: "os:linux,benchmark" })).toBe(false);
+  expect(isExclusive({ weight: "heavy" })).toBe(false);
+});
+
 test("pickTask: a higher-priority online machine with room takes the task first; a saturated one or a long wait does not hold it", async () => {
   const { pickTask, writeDoc, P, hostName } = await import("../src/core");
   const { writeFileSync, mkdirSync, rmSync } = await import("node:fs");
@@ -1040,4 +1196,51 @@ test("a parked run reports progress to the chat once per new summary", () => {
   expect(waitProgressIsNew({ wait_note: "old" }, { summary: "CI green, merge card next", waiting_on: "owner" })).toBe(true);
   expect(waitProgressIsNew({}, { summary: "", waiting_on: "CI" })).toBe(false);
   expect(waitProgressIsNew({}, checkpointFallback("T-1", "/tmp/r.log"))).toBe(false);
+});
+
+test("an update overrides local edits, commits and branches, keeping a copy of each", async () => {
+  const { $ } = await import("bun");
+  const { existsSync, readdirSync, readFileSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const { forceToUpstream } = await import("../src/setup");
+  const root = mkdtempSync(join(tmpdir(), "noop-force-"));
+  const origin = join(root, "origin.git"), dev = join(root, "dev"), install = join(root, "install"), backup = join(root, "backup");
+  const git = (dir: string, ...a: string[]) => $`git -c user.name=t -c user.email=t@t -c init.defaultBranch=main ${a}`.cwd(dir).quiet();
+  await $`git init -q --bare -b main ${origin}`.quiet();
+  await $`git clone -q ${origin} ${dev}`.quiet();
+  writeFileSync(join(dev, "a.ts"), "v1\n");
+  await git(dev, "add", "."); await git(dev, "commit", "-qm", "v1"); await git(dev, "push", "-q", "origin", "HEAD:main");
+  await $`git clone -q ${origin} ${install}`.quiet();
+  writeFileSync(join(dev, "a.ts"), "v2\n");
+  await git(dev, "commit", "-qam", "v2"); await git(dev, "push", "-q", "origin", "HEAD:main");
+  await git(install, "fetch", "-q");
+
+  // an uncommitted edit on main: saved as a patch, then origin wins
+  writeFileSync(join(install, "a.ts"), "hand edit\n");
+  let r = await forceToUpstream(install, null, "@{u}", backup);
+  expect(r.ok).toBe(true);
+  expect(readFileSync(join(install, "a.ts"), "utf8")).toBe("v2\n");
+  expect(r.note).toContain("a.ts");
+  expect(readFileSync(join(backup, readdirSync(backup)[0]), "utf8")).toContain("+hand edit");
+
+  // a branch with its own commit and an edit: back on main at origin, the branch keeps its commit
+  await git(install, "checkout", "-qb", "agent/x");
+  writeFileSync(join(install, "a.ts"), "branch work\n");
+  await git(install, "commit", "-qam", "branch work");
+  writeFileSync(join(install, "a.ts"), "more\n");
+  r = await forceToUpstream(install, "main", "origin/main", backup);
+  expect(r.ok).toBe(true);
+  expect((await git(install, "rev-parse", "--abbrev-ref", "HEAD")).stdout.toString().trim()).toBe("main");
+  expect(readFileSync(join(install, "a.ts"), "utf8")).toBe("v2\n");
+  expect((await git(install, "log", "-1", "--format=%s", "agent/x")).stdout.toString().trim()).toBe("branch work");
+
+  // an unpushed commit on main: kept on a noop/local-* branch
+  writeFileSync(join(install, "a.ts"), "local commit\n");
+  await git(install, "commit", "-qam", "local");
+  const sha = (await git(install, "rev-parse", "--short=7", "HEAD")).stdout.toString().trim();
+  r = await forceToUpstream(install, null, "@{u}", backup);
+  expect(r.ok).toBe(true);
+  expect(readFileSync(join(install, "a.ts"), "utf8")).toBe("v2\n");
+  expect(r.note).toContain(`noop/local-${sha}`);
+  expect(existsSync(join(install, ".git", "refs", "heads", "noop", `local-${sha}`))).toBe(true);
 });

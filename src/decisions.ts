@@ -76,6 +76,9 @@ export function openDecision(task: Record<string, string>, res: Result, host: st
 
 type Verdict = { verdict: "decided" | "sent_back" | "hold"; answer?: string; reason: string; cite?: string };
 
+/** Cards from the Slack watch: their answer is posted in Slack under the owner's name, so the judge never picks it. */
+export const isSlackCard = (meta: { source?: string }) => meta.source === "routine:slack-watch";
+
 export async function judge(id: string, cfg: Cfg): Promise<Verdict | null> {
   if (cfg.judge?.enabled === false) return { verdict: "hold", reason: "judge disabled" };
   const { meta, body } = readDoc(P("decisions", "open", `${id}.md`));
@@ -131,6 +134,17 @@ function learn(meta: Record<string, string>, answer: string, by: string): Record
   return extra;
 }
 
+/** The full text of the option(s) the answer picks, so the resumed agent acts on what the option says, not on the
+ *  letter read against the question (D-1180: "接受…？" answered "A", where A was "不接受"). Free-text answers add nothing. */
+export function chosenOptions(options: string | undefined, answer: string): string {
+  const opts = (options ?? "").split(" | ").filter(Boolean);
+  const picks = choice(answer).split(",").filter(Boolean);
+  const lines = picks.map(p => opts.find(o => choice(o) === p)).filter((o): o is string => !!o);
+  if (!lines.length) return "";
+  return `Chosen option (act on this text, not on the letter or the question's wording; re-read it before any ` +
+    `approve, request-changes, merge, close or publish):\n${lines.map(l => `> ${l}`).join("\n")}\n`;
+}
+
 /** Tasks a card resumes: a supervisor card covers several tasks that share one cause. */
 const cardTasks = (meta: Record<string, string>) => (meta.tasks || meta.task || "").split(",").filter(Boolean);
 
@@ -151,7 +165,7 @@ export function closeDecision(id: string, answer: string, by: string, note = "")
     const gated = /^owner/.test(by) && !meta.supervisor_cause;
     writeDoc(P("tasks", "inbox", `${task}.md`),
       { ...tm, claimed_by: undefined, status: undefined, resumes: id, gate_override: gated ? id : undefined },
-      `${tb}\n\n## Decision ${id} (${by})\nQ: ${meta.question}\nA: **${answer}**\nContinue the task accordingly.\n`);
+      `${tb}\n\n## Decision ${id} (${by})\nQ: ${meta.question}\nA: **${answer}**\n${chosenOptions(meta.options, answer)}Continue the task accordingly.\n`);
     unlinkSync(t);
   }
   }
@@ -196,20 +210,40 @@ export function ignoreDecision(id: string, by: string): boolean {
   return true;
 }
 
-/** Owner corrected an answer they just gave: put the task back in the queue with the correction on top. */
+/** Owner corrected an answer they just gave: update the closed card and put the task back in the queue with the correction on top. */
 export function amendDecision(id: string, text: string, by: string): string | null {
   const d = P("decisions", "closed", `${id}.md`);
   if (!existsSync(d)) return null;
-  const tid = readDoc(d).meta.task;
+  const { meta: dm, body: db } = readDoc(d);
+  const tid = dm.task;
   if (!tid) return null;
   for (const dir of ["inbox", "active", "blocked", "done"]) {
     const t = P("tasks", dir, `${tid}.md`);
     if (!existsSync(t)) continue;
     const { meta, body } = readDoc(t);
-    const note = `\n\n## Owner correction to ${id} (${by}) — overrides the answer above\n${text}\nDo not act on the earlier answer where this contradicts it.\n`;
-    if (dir === "active") { writeDoc(t, meta, body + note); return tid; }
-    writeDoc(P("tasks", "inbox", `${tid}.md`), { ...meta, claimed_by: undefined, status: undefined, gate_override: undefined }, body + note);
-    if (dir !== "inbox") unlinkSync(t);
+    const note = `\n\n## Owner correction to ${id} (${by}) — overrides the answer above\n${text}\n${chosenOptions(dm.options, text)}Do not act on the earlier answer where this contradicts it.\n`;
+    if (dir === "active") writeDoc(t, meta, body + note);
+    else {
+      writeDoc(P("tasks", "inbox", `${tid}.md`), { ...meta, claimed_by: undefined, status: undefined, gate_override: undefined }, body + note);
+      if (dir !== "inbox") unlinkSync(t);
+    }
+    const nextMeta: Record<string, string | undefined> = {
+      ...dm,
+      answer: text,
+      answered_by: by,
+      answered: now(),
+      amended: "yes",
+      ignored: undefined,
+      shadow_agree: undefined,
+      overrode_recommendation: undefined,
+    };
+    if (/^owner/.test(by)) {
+      if (dm.shadow_verdict && dm.shadow_answer) nextMeta.shadow_agree = choice(dm.shadow_answer) === choice(text) ? "yes" : "no";
+      if (dm.recommendation && dm.kind !== "proposals" && choice(dm.recommendation) !== choice(text)) {
+        nextMeta.overrode_recommendation = "yes";
+      }
+    }
+    writeDoc(d, nextMeta, `${db}\n## Owner correction (${by})\n${text}\n`);
     return tid;
   }
   return null;
@@ -236,6 +270,10 @@ export async function routeDecision(id: string, cfg: Cfg, host: string) {
   if (v && v.verdict !== "hold" && isMergeCard(meta)) { // the judge's answer cannot click merge: hold for the owner
     journal(host, L(`👤 ${id} is a merge card, the judge does not answer it (the judge thinks: ${v.answer ?? v.reason})`, `👤 ${id} 是合并卡，judge 不代答（judge 认为：${v.answer ?? v.reason}）`));
     v = { verdict: "hold", reason: "merge card" };
+  }
+  if (v && v.verdict !== "hold" && isSlackCard(meta)) { // a Slack reply goes out as the owner: only the owner picks it (T-13840)
+    journal(host, L(`👤 ${id} is a Slack reply card, the judge does not answer it (the judge thinks: ${v.answer ?? v.reason})`, `👤 ${id} 是 Slack 代答卡，judge 不代答（judge 认为：${v.answer ?? v.reason}）`));
+    v = { verdict: "hold", reason: "slack reply card" };
   }
   if (v?.verdict === "decided" && v.answer) {
     closeDecision(id, v.answer, "judge", `Reason: ${v.reason} (cite: ${v.cite ?? "-"})`);
@@ -266,7 +304,8 @@ export async function routeDecision(id: string, cfg: Cfg, host: string) {
     meta.recommendation ? L(`\nRecommended: *${meta.recommendation}*`, `\n建议：*${meta.recommendation}*`) : "",
   ].filter(Boolean).join("\n");
   const ids = await notify(text, cfg, { kind: menu ? "menu" : "decision", ref: id, options: opts,
-    attachments: (meta.attachments ?? "").split(" | ").filter(Boolean), from: `${agentName(meta.agent)}@${meta.host}` });
+    attachments: (meta.attachments ?? "").split(" | ").filter(Boolean), from: `${agentName(meta.agent)}@${meta.host}`,
+    ...(menu ? {} : { brief: { tag: "decide" as const } }) });
   writeDoc(P("decisions", "open", `${id}.md`), { ...meta, held: now(), notified: ids.join(",") }, body);
   journal(host, `📨 ${id} held for owner: ${meta.question}`);
 }

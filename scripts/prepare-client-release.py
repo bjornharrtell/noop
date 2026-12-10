@@ -22,5 +22,13 @@ config['updater']['url'] = 'https://noop.allsum.io/api/updates/direct/latest.jso
 if args.channel == 'store':
     config['id'] = 'dev.huacnlee.noop'
     config['updater']['url'] = 'https://github.com/huacnlee/noop/releases/latest/download/store-latest.json'
+    # The Mac App Store takes only sandboxed apps; the direct download stays unsandboxed.
+    config.setdefault('macos', {})['entitlements'] = {
+        **config['macos'].get('entitlements', {}),
+        'com.apple.security.app-sandbox': True,
+        'com.apple.security.network.client': True,
+        'com.apple.security.device.audio-input': True,
+        'com.apple.security.files.user-selected.read-only': True,
+    }
 path.write_text(json.dumps(config, indent=2) + '\n')
 (args.app / 'version.ts').write_text(f'export const CLIENT_VERSION = "{args.version}";\n')

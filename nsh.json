@@ -3,6 +3,7 @@
   "id": "dev.noop.app",
   "version": "1.0.1",
   "build": 1,
+  "minRuntime": "0.9.0",
   "entry": "app/App.tsx",
   "features": [
     "websocket"
@@ -25,6 +26,12 @@
     "application": true,
     "clipboard": true,
     "statusBar": true,
+    "windows": {
+      "kinds": [
+        "normal"
+      ],
+      "max": 2
+    },
     "network": {
       "hosts": [
         "*"
@@ -69,6 +76,11 @@
       "usesNonExemptEncryption": false,
       "release": "auto"
     },
+    "macos": {
+      "appId": "6835723652",
+      "usesNonExemptEncryption": false,
+      "release": "auto"
+    },
     "linux": {
       "license": "MIT",
       "developer": "Jason Lee",
@@ -90,15 +102,20 @@
     "publisher": "CN=43482E1E-9E96-4A95-82A1-D43F087CD981",
     "publisherDisplayName": "huacnlee"
   },
+  "macos": {
+    "infoPlist": {
+      "LSApplicationCategoryType": "public.app-category.developer-tools"
+    }
+  },
   "dependencies": {
     "nsh-extra": {
-      "version": "^0.7.0",
+      "version": "^0.9",
       "features": [
         "speech"
       ]
     },
-    "nsh-icon": "^0.2.2",
-    "nsh-icon-lucide": "^0.2.1",
-    "nsmetry": "^0.1.0"
+    "nsh-icon": "^0.2.3",
+    "nsh-icon-lucide": "^0.2.3",
+    "nsmetry": "^0.1.1"
   }
 }

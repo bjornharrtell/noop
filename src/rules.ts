@@ -9,9 +9,9 @@
 //     listed with its path too (nothing is cut in the middle, nothing disappears without a trace),
 //   - a memory file that outgrows FILE_BUDGET makes the primary host queue one compaction task (maybeCompactMemory):
 //     an agent merges duplicates and moves superseded entries verbatim to memory/archive/, with a diff in reports/.
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { DATA, HOME_DIR, MEMORY_LOGS, P, isMemoryArchive, list, newTask, readDoc } from "./core";
+import { DATA, HOME_DIR, MEMORY_LOGS, P, isMemoryArchive, list, newTask, readDoc, writeDoc } from "./core";
 
 export const RULES_FILE = join(HOME_DIR, "rules.md");
 /** Characters of rules.md, kept well under Claude Code's 150k warning so a day of new rules does not tip it over. */
@@ -101,7 +101,8 @@ Return done with the before and after character count of each file in the summar
 
 /** Queue one compaction task when a memory file is over FILE_BUDGET, at most once a day and never while one is open. */
 export function maybeCompactMemory(host: string, build = lastRules(), now = Date.now()): string | null {
-  if (!build?.oversized.length) return null;
+  if (!build) return null;
+  if (!build.oversized.length) { retireResolvedCompaction(); return null; }
   const open = OPEN.some((f) => list(P("tasks", f), /^T-.*\.md$/).some((p) => readDoc(p).meta.kind === "memory-compact"));
   if (open) return null;
   let at = 0;
@@ -112,4 +113,19 @@ export function maybeCompactMemory(host: string, build = lastRules(), now = Date
   mkdirSync(HOME_DIR, { recursive: true });
   writeFileSync(COMPACT_STATE(), JSON.stringify({ at: now, task: id, host }));
   return id;
+}
+
+/** At onboarding the compaction task waits in tasks/proposed for the owner. When the files fit again before that (an
+ *  evolve run or learn compacted them), the copy describes a problem that is gone, yet it keeps sitting in every
+ *  approval batch and, being "open", blocks the next compaction. Retire it like a superseded routine copy. */
+function retireResolvedCompaction(): string[] {
+  const out: string[] = [];
+  for (const p of list(P("tasks", "proposed"), /^T-.*\.md$/)) {
+    const { meta, body } = readDoc(p);
+    if (meta.kind !== "memory-compact") continue;
+    writeDoc(P("tasks", "rejected", `${meta.id}.md`), { ...meta, approval: "superseded:resolved" }, body + "\n\n## Note\nevery memory file fits its budget again\n");
+    unlinkSync(p);
+    out.push(meta.id);
+  }
+  return out;
 }

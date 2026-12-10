@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { seal, secretProblem, unseal } from "../cloud/src/secrets";
+import { ACCOUNT_SECRET, seal, secretProblem, unseal } from "../cloud/src/secrets";
 import { sharedSecrets, _resetSecretCache } from "../src/secrets";
 import { mcpLaunch } from "../src/runner";
 import { existsSync, readFileSync, statSync } from "node:fs";
@@ -18,6 +18,12 @@ describe("shared secrets", () => {
     expect(secretProblem("1BAD", "x")).not.toBeNull();
     expect(secretProblem("A-B", "x")).not.toBeNull();
     expect(secretProblem("A", "x".repeat(9000))).not.toBeNull();
+  });
+  test("only AI-account credentials can be read back by the owner's account editor", () => {
+    for (const n of ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY_2", "ANTHROPIC_BASE_URL_12", "CLAUDE_ACCOUNT_GW_API_KEY",
+      "CLAUDE_ACCOUNT_GW_API_KEY_3", "CLAUDE_ACCOUNT_WORK_TEAM_BASE_URL", "CLAUDE_ACCOUNT_HUACNLEE_APPY_TOKEN"]) expect(ACCOUNT_SECRET.test(n)).toBe(true);
+    for (const n of ["GITHUB_TOKEN", "SLACK_BOT_TOKEN", "ANTHROPIC_API_KEY_1", "ANTHROPIC_API_KEY_100", "MCP_OAUTH_LINEAR", "CLAUDE_ACCOUNT__TOKEN",
+      "anthropic_api_key", "OPENAI_API_KEY"]) expect(ACCOUNT_SECRET.test(n)).toBe(false);
   });
   test("a machine fetches values with its machine key; a failure keeps the last good set", async () => {
     _resetSecretCache();

@@ -8,11 +8,14 @@ import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { type Jwk, newVapidKeys } from "../cloud/src/push";
 import { ipAllowed, normalizeAllowList, parseAllowList } from "../cloud/src/ipallow";
-import { type Cfg, CODE, L, P, _commitPush, _pull, hostName, journal, locked, HOME_DIR } from "./core";
+import { type Cfg, CODE, L, P, _commitPush, _pull, hostName, journal, loadConfig, locked, HOME_DIR } from "./core";
 import { updateChannel } from "./channels";
+import { briefFeedback } from "./briefing";
 import { writeHubToml } from "./sync";
 import { build as telemetryBuild, telemetryEnabled } from "./telemetry";
 import { ensureWebClient } from "./webclient";
+import { checkSlack, slackStatus } from "./slack";
+import { dismissVerify, insights } from "./insights";
 import { type Event, MEDIA, appendEvent, applyOp, handleOwnerMessage, saveSettings, setMirror, settingsView, status, cancelTask, setHostAuth, updateFleet } from "./server";
 
 const base = (cfg: Cfg) => String(cfg.cloud?.url ?? "").replace(/\/$/, "");
@@ -76,7 +79,7 @@ export function startCloudBridge(cfg: Cfg) {
   const sameHub = saved.url === base(cfg);
   const seen: string[] = Array.isArray(saved.seen) ? saved.seen : [];
   const saveCursor = () => { try { writeFileSync(cursorFile, JSON.stringify({ url: base(cfg), after, seen: seen.slice(-500) })); } catch {} };
-  let after = sameHub ? Number(saved.after) || 0 : 0, n = 0, busy = false, lastStatus = "", lastShape = "", lastPush = 0;
+  let after = sameHub ? Number(saved.after) || 0 : 0, n = 0, busy = false, lastStatus = "", lastShape = "", lastPush = 0, lastSlack = "";
   let watchers = 1; // owner clients connected (the Worker reports it); until it says otherwise, assume someone looks
   // push the dashboard at once when its shape changes (an answered decision must leave "待你决定" at once); live agent
   // activity alone is pushed at most once a minute and only while an owner client is open; an unchanged dashboard
@@ -87,7 +90,8 @@ export function startCloudBridge(cfg: Cfg) {
     const shape = JSON.stringify({ ...s, active: s.active.map(({ activity: _, ...t }) => t) });
     const due = shape !== lastShape || (watchers > 0 && st !== lastStatus && Date.now() - lastPush > 60_000) || force;
     if (!due) return;
-    const r = await call(cfg, "/api/host/state", { method: "PUT", body: JSON.stringify({ status: s, settings: settingsView() }) });
+    // insights only on the forced ~15 min push: they move slowly and the Worker has a write budget
+    const r = await call(cfg, "/api/host/state", { method: "PUT", body: JSON.stringify({ status: s, settings: settingsView(), ...(force ? { insights: insights() } : {}) }) });
     if (r) { lastStatus = st; lastShape = shape; lastPush = Date.now(); if (typeof r.watchers === "number") watchers = r.watchers; }
   };
   // housekeeping every few seconds: mirror events up, push the dashboard (both cost nothing when nothing changed)
@@ -95,7 +99,10 @@ export function startCloudBridge(cfg: Cfg) {
     if (busy) return; busy = true;
     try {
       await flush();
-      await pushStatus(n++ % 300 === 0); // a forced re-push every ~15 min; the Worker skips unchanged writes
+      // the Slack connection's state is in the settings view: push it when it changes (connect/disconnect, a batch)
+      const sk = JSON.stringify(slackStatus());
+      await pushStatus(n++ % 300 === 0 || sk !== lastSlack); // a forced re-push every ~15 min; the Worker skips unchanged writes
+      lastSlack = sk;
       if (!live && Date.now() - lastDrain > 60_000) void drain(); // no socket: poll the inbox once a minute
     } catch (err) { console.error(`cloud bridge: ${err}`); }
     busy = false;
@@ -123,8 +130,14 @@ export function startCloudBridge(cfg: Cfg) {
       if (error) await call(cfg, "/api/host/allow-ips", { method: "POST", body: JSON.stringify({ value: it.value, error }) });
     } else if (it.type === "auth") {
       await setHostAuth(it.host, it.cli, it.mode);
+    } else if (it.type === "brief" && typeof it.agent === "string") {
+      await locked(async () => { briefFeedback(it.agent, it.useful === true); await _commitPush(`briefing feedback ${it.agent}`); });
+    } else if (it.type === "dismiss_verify" && Array.isArray(it.ids)) {
+      await locked(async () => { const d = dismissVerify(it.ids.map(String)); if (d.length) await _commitPush(`verified by owner ${d.join(" ")}`); });
     } else if (it.type === "update") {
       await updateFleet();
+    } else if (it.type === "slack_check") { // Settings → Slack → Check: the result rides on the Slack status, pushed when it changes
+      await checkSlack(loadConfig()).catch((e) => console.error(`slack check: ${e}`));
     } else if (it.type === "settings") {
       await saveSettings(it.patch);
       await call(cfg, "/api/host/state", { method: "PUT", body: JSON.stringify({ settings: settingsView() }) });

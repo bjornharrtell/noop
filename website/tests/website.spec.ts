@@ -12,6 +12,13 @@ test('English and Chinese routes keep correct links, language and metadata', asy
   await expect(page.locator('link[rel="canonical"]')).toHaveAttribute('href', 'https://huacnlee.github.io/noop/');
   await expect(page.locator('link[rel="icon"]')).toHaveAttribute('href', '/noop/icon.png');
   expect((await page.request.get('/noop/icon.png')).ok()).toBe(true);
+  await expect(page.getByRole('link', { name: 'Download on the App Store for iPhone' })).toHaveAttribute('href', 'https://apps.apple.com/app/id6835723652');
+  await expect(page.getByRole('link', { name: 'Download the APK for Android' })).toHaveAttribute('href', 'https://github.com/huacnlee/noop/releases/latest/download/noop-android.apk');
+  await expect(page.getByRole('link', { name: /Mac App Store/ })).toHaveAttribute('href', 'https://apps.apple.com/app/id6835723652?platform=mac');
+  await expect(page.locator('#desktop-download')).toHaveAttribute('href', /noop-(macos-arm64\.zip|windows-x86_64\.zip|linux-x86_64\.tar\.gz)$/);
+  for (const [name, file] of [['Windows', 'noop-windows-x86_64.zip'], ['Linux', 'noop-linux-x86_64.tar.gz']]) {
+    await expect(page.locator('.get-app-note').getByRole('link', { name, exact: true })).toHaveAttribute('href', `https://github.com/huacnlee/noop/releases/latest/download/${file}`);
+  }
   await expect(page.getByRole('link', { name: 'Native Shell' })).toHaveAttribute('href', 'https://nsh.dev');
 
   await page.locator('#language-toggle').click();
@@ -126,6 +133,7 @@ test('tabs switch with mouse and keyboard and copy the chosen command', async ({
   await page.getByRole('tab', { name: 'More machines', exact: true }).focus();
   await page.keyboard.press('End');
   await expect(client).toBeFocused();
+  await expect(page.getByRole('tabpanel').getByRole('link', { name: /App Store/ })).toHaveAttribute('href', 'https://apps.apple.com/app/id6835723652');
   await expect(page.getByRole('tabpanel').getByRole('link', { name: /Android/ })).toHaveAttribute('href', 'https://github.com/huacnlee/noop/releases/latest/download/noop-android.apk');
   await expect(page.getByRole('tabpanel').getByRole('link', { name: /iOS/ })).toHaveAttribute('href', 'https://github.com/huacnlee/noop/releases/latest/download/noop-ios-unsigned.ipa');
   await page.locator('[data-copy="command-client-0"]').click();
@@ -164,16 +172,27 @@ for (const width of [360, 768, 1440]) {
   });
 }
 
-test('keyboard reaches skip link and section link', async ({ page }) => {
+test('keyboard reaches skip link and download buttons', async ({ page }) => {
   await page.goto('./');
   await page.keyboard.press('Tab');
   await expect(page.getByRole('link', { name: 'Skip to content' })).toBeFocused();
   await page.keyboard.press('Enter');
   await page.keyboard.press('Tab');
-  await expect(page.getByRole('link', { name: 'See how it works' })).toBeFocused();
-  await page.keyboard.press('Enter');
-  await expect(page).toHaveURL(/#workflow$/);
+  await expect(page.locator('#desktop-download')).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(page.getByRole('link', { name: 'Download on the App Store for iPhone' })).toBeFocused();
 });
+
+for (const [device, userAgent, store] of [['iPhone', 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148', 'ios'], ['Android', 'Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 Chrome/130 Mobile Safari/537.36', 'android']]) {
+  test(`${device} hides the desktop download and highlights its store`, async ({ browser }) => {
+    const context = await browser.newContext({ userAgent, viewport: { width: 390, height: 844 }, baseURL: 'http://127.0.0.1:4327/noop/' });
+    const page = await context.newPage();
+    await page.goto('./');
+    await expect(page.locator('#desktop-download')).toBeHidden();
+    await expect(page.locator(`#${store}-download`)).toHaveClass(/primary/);
+    await context.close();
+  });
+}
 
 test('Chinese headings have no trailing full stop', async ({ page }) => {
   await page.goto('./zh-CN/');

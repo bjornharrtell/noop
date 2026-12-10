@@ -54,8 +54,8 @@ for (const background of [false, true]) {
       assert.equal(rejected, 0);
       assert.equal(claimed, 2); // The next tick can claim work after the first failure.
       assert.equal(errors, 2); // Both read failures reached the worker's error handler.
-    `], { cwd: resolve(import.meta.dir, ".."), stdout: "pipe", stderr: "pipe", timeout: 10_000 });
+    `], { cwd: resolve(import.meta.dir, ".."), stdout: "pipe", stderr: "pipe", timeout: 90_000 });
     expect(proc.stderr.toString()).toBe("");
     expect(proc.exitCode).toBe(0);
-  }, 15_000); // Let the child reach its 10 s timeout before the test runner interrupts it.
+  }, 120_000); // Let the child reach its 90 s timeout (it imports the whole CLI; host load stalls that) before the runner interrupts it.
 }

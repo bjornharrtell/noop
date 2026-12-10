@@ -28,7 +28,6 @@ export type UpdaterApi = {
 
 export type UpdateState =
   | { kind: "none" }
-  | { kind: "shell"; version: string; url: string; canInstall: boolean; phase: "available" | "downloading" | "installing" | "failed"; progress?: number | null; message?: string }
   /** Downloaded and verified: a restart applies it (a package's restart when `package`). */
   | { kind: "ready"; version: string; package?: true }
   /** A package downloaded where the app cannot restart itself: it runs from the next launch, nothing to press. */
@@ -38,16 +37,48 @@ export type UpdateState =
   | { kind: "installing"; version: string }
   | { kind: "failed"; version: string; message: string; package?: true };
 
+/**
+ * A newer installed app (shell) next to the code update, never instead of it: an OTA package that is ready keeps its
+ * restart, and the shell stays an optional step in Settings.
+ */
+export type ShellUpdateState = { version: string; url: string; canInstall: boolean; phase: "available" | "downloading" | "installing" | "failed"; progress?: number | null; message?: string };
+
+export type UpdateOptions = {
+  onShell?: (state: ShellUpdateState | null) => void;
+  /**
+   * False where the shell is never offered: on iOS the App Store build lags behind a release (it may still be in
+   * review), so the app only takes the code by OTA and the store updates the shell on its own.
+   */
+  offerShell?: boolean;
+};
+
 export const CHECK_EVERY_MS = 60 * 60 * 1000;
 
-export function createUpdates(api: UpdaterApi, onChange: (state: UpdateState) => void) {
+export function createUpdates(api: UpdaterApi, onChange: (state: UpdateState) => void, options: UpdateOptions = {}) {
+  const offerShell = options.offerShell ?? true;
   let state: UpdateState = { kind: "none" };
+  let shell: ShellUpdateState | null = null;
   let busy = false;
   let heldPackage: (FoundPackage & { state: UpdateState }) | null = null;
   let lastPackageError: unknown = null;
+  /** The same state again is not a change: the hourly check would otherwise re-render the same row. */
   const set = (next: UpdateState) => {
+    if (JSON.stringify(next) === JSON.stringify(state)) return;
     state = next;
     onChange(next);
+  };
+  const setShell = (next: ShellUpdateState | null) => {
+    if (!shell && !next) return;
+    shell = next;
+    options.onShell?.(next);
+  };
+  const shellBusy = () => shell?.phase === "downloading" || shell?.phase === "installing";
+  /** The shell found by this check; a failed one keeps its message until a newer version comes. */
+  const offer = (found: FoundUpdate) => {
+    if (!offerShell) return setShell(null);
+    if (shell?.version === found.version && shell.phase === "failed") return;
+    if (shell?.version === found.version && shell.url === found.url && shell.canInstall === found.canInstall) return;
+    setShell({ version: found.version, url: found.url, canInstall: found.canInstall, phase: "available" });
   };
 
   /** A failed check or download stays silent and the next tick tries again: a blip is not worth a banner. */
@@ -68,31 +99,41 @@ export function createUpdates(api: UpdaterApi, onChange: (state: UpdateState) =>
       return "failed";
     }
     const k = (state as UpdateState).kind;
-    return k === "ready" || k === "staged" ? "ready" : k === "shell" || k === "link" ? "shell" : k === "failed" || lastPackageError ? "failed" : "latest";
+    if (k === "ready" || k === "staged") return "ready";
+    if (k === "failed" || lastPackageError) return "failed";
+    return k === "link" || shell ? "shell" : "latest";
   }
 
   async function run(manual: boolean) {
     // A download waiting for its restart keeps being checked: a newer release replaces it, so the restart lands on
     // the latest instead of one version short (nsh/updater keeps the held download when the same version comes back).
-    if (busy || state.kind === "installing" || state.kind === "failed" || (state.kind === "shell" && state.phase !== "available")) return;
+    if (busy || state.kind === "installing" || state.kind === "failed" || shellBusy()) return;
     busy = true;
     let downloading = false;
     let packageState: UpdateState | null = null;
     try {
+      // The OTA comes first: a shell check that fails or finds a newer shell never hides it.
       packageState = await checkPackage();
       const found = await api.check();
-      if (!found) { if (packageState || state.kind !== "none") set(packageState ?? { kind: "none" }); return; }
-      // A staged OTA or a running package keeps the full shell update an explicit, optional action.
+      if (!found) {
+        setShell(null);
+        if (packageState || state.kind !== "none") set(packageState ?? { kind: "none" });
+        return;
+      }
+      // An OTA package covers the code (ready, staged or already running): the shell is the optional extra, and a
+      // whole-app download held from an earlier check is dropped because the running code already has it.
       if (packageState || found.shell) {
-        set({ kind: "shell", version: found.version, url: found.url, canInstall: found.canInstall, phase: "available" });
+        offer(found);
+        set(packageState ?? { kind: "none" });
         return;
       }
       // Phones (no in-app restart) never send the owner to a store: the store lags behind releases and code arrives
       // by OTA. A shell the app cannot install itself is the optional update next to the shell's version in Settings.
       if (!found.canInstall && api.packages && !api.packages.restart) {
-        set({ kind: "shell", version: found.version, url: found.url, canInstall: false, phase: "available" });
+        offer(found);
         return;
       }
+      setShell(null);
       if (!found.canInstall) return set({ kind: "link", version: found.version, url: found.url });
       if (state.kind === "ready" && state.version === found.version) return;
       downloading = true;
@@ -126,27 +167,28 @@ export function createUpdates(api: UpdaterApi, onChange: (state: UpdateState) =>
     } catch (e) {
       console.warn("package update failed:", String(e));
       lastPackageError = e;
-      return null;
+      // A blip in the check keeps the package already downloaded and verified.
+      return heldPackage?.state ?? null;
     }
   }
 
   async function installShell() {
-    if (busy || state.kind !== "shell" || !["available", "failed"].includes(state.phase)) return;
-    const found = state;
+    if (busy || !shell || !["available", "failed"].includes(shell.phase)) return;
+    const found = shell;
     busy = true;
     try {
       if (!found.canInstall) {
         if (!api.open) throw new Error("Cannot open the update link");
         await api.open(found.url);
-        set({ ...found, phase: "available", message: undefined });
+        setShell({ ...found, phase: "available", message: undefined });
         return;
       }
-      set({ ...found, phase: "downloading", progress: null, message: undefined });
-      await api.download((progress) => set({ ...found, phase: "downloading", progress, message: undefined }));
-      set({ ...found, phase: "installing", message: undefined });
+      setShell({ ...found, phase: "downloading", progress: null, message: undefined });
+      await api.download((progress) => setShell({ ...found, phase: "downloading", progress, message: undefined }));
+      setShell({ ...found, phase: "installing", message: undefined });
       await api.install();
     } catch (e) {
-      set({ ...found, phase: "failed", message: e instanceof Error ? e.message : String(e) });
+      setShell({ ...found, phase: "failed", message: e instanceof Error ? e.message : String(e) });
     } finally {
       busy = false;
     }

@@ -9,6 +9,8 @@
 
 export const SECRET_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 export const SECRET_MAX = 8192;
+/** AI-account credentials (app/App.tsx AccountRows): the only shared secrets the owner's app may read back. */
+export const ACCOUNT_SECRET = /^(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_(API_KEY|BASE_URL)(_([2-9]|[1-9]\d))?|CLAUDE_ACCOUNT_[A-Z0-9]+(_[A-Z0-9]+)*?_(TOKEN|API_KEY|BASE_URL)(_([2-9]|[1-9]\d))?)$/;
 export type SecretInfo = { name: string; updated: string };
 
 const enc = new TextEncoder();

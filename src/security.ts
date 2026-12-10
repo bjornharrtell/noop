@@ -1,6 +1,6 @@
 // `noop security`: a deterministic check of this Noop deployment and this machine's Noop setup. The weekly built-in
 // routine `security-check` runs it first, then looks at the rest of the computer. Read-only: it never changes anything.
-import { existsSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { okRedirect } from "../cloud/src/mcp";
 import { parseAllowList } from "../cloud/src/ipallow";
@@ -79,6 +79,8 @@ export async function securityReport(cfg: Cfg, host: string, primary: boolean): 
     const mode = statSync(f).mode & 0o777;
     if (mode & 0o077) add("bad", "本机", L(`${f} has mode ${mode.toString(8)}, readable by other users: chmod 600 ${f}`, `${f} 权限是 ${mode.toString(8)}，其他用户可读：chmod 600 ${f}`));
   }
+  const shared = existsSync(P("config.toml")) ? sharedSecrets(Bun.TOML.parse(readFileSync(P("config.toml"), "utf8")) as Cfg) : [];
+  if (shared.length) add("warn", "本机", L(`The shared config.toml (synced to every host and the cloud) holds secrets: ${shared.join(", ")}. Move them to config.local.toml (never synced) and rotate them`, `共享的 config.toml（会同步到每台主机和云端）里有密钥：${shared.join("、")}。移到 config.local.toml（不同步）并更换`));
   const srv = cfg.server ?? {};
   if (primary && srv.enabled !== false) {
     const h = String(srv.host ?? "0.0.0.0");
@@ -87,6 +89,11 @@ export async function securityReport(cfg: Cfg, host: string, primary: boolean): 
   }
   return out;
 }
+
+// Secret values that belong in config.local.toml, not in the shared config.toml that sync uploads.
+const SECRET_KEYS = [["email", "pass"], ["server", "token"], ["notify", "slack_bot_token"], ["notify", "discord_bot_token"]] as const;
+export const sharedSecrets = (shared: Cfg): string[] =>
+  SECRET_KEYS.filter(([s, k]) => String(shared?.[s]?.[k] ?? "").trim() !== "").map(([s, k]) => `[${s}] ${k}`);
 
 const owners = (cfg: Cfg) => String(cfg.email?.to ?? "").split(",").map((e) => e.trim()).filter(Boolean);
 

@@ -4,7 +4,7 @@ export const copy = {
     skip: 'Skip to content', sponsor: 'Sponsor me', sponsorText: 'If this helps you, please sponsor me.', sponsorButton: 'Sponsor on GitHub', source: 'Source', language: 'Language', darkMode: 'Dark mode', nav: 'Main navigation',
     eyebrow: 'Your own AI team', title: 'Your day can be a no-op.',
     intro: 'Noop runs a small team of Claude Code and Codex agents on your own computers. They do your daily work, decide what they can based on how you’ve decided before, and only ask you when something really needs you, with a short list of options.',
-    explore: 'See how it works', note: 'Your machines · Your Cloudflare account · Open source',
+    storeLinks: 'Get the app', downloadFor: 'Download for', iosCaption: 'Download for iPhone', iosLabel: 'Download on the App Store for iPhone', androidCaption: 'Download APK', androidLabel: 'Download the APK for Android', desktopAll: 'Desktop:', macAppStore: 'On a Mac, also on the Mac App Store', note: 'Your machines · Your Cloudflare account · Open source',
     illustration: 'An example decision card: the team asks one question with three options, and the recommended option is chosen.',
     card: {
       status: 'Team working · 3 running', tag: 'Needs a decision', id: 'D-0012', replied: 'Replied',
@@ -28,7 +28,7 @@ export const copy = {
     firstNote: 'Run this once, on an always-on macOS or Linux machine. It becomes the primary; on macOS, keep it logged in and awake (closing the lid pauses coordination). You’ll be asked to log in to your Cloudflare account once, and the free plan is enough.',
     moreNote: 'Add machines whenever you like. They help when they’re online and are never waited for.',
     clientNote: 'Optional: your Noop address also works in a browser. Needs Apple silicon on macOS 14+, x86_64 Linux with GTK 4.14+ and glibc 2.39+ (Ubuntu 24.04 or newer), or Windows x86_64. Run it again to update.',
-    android: 'Android 9+ APK', ios: 'iOS 15+ IPA (unsigned)',
+    appStore: 'App Store (iPhone, Mac)', android: 'Android 9+ APK', ios: 'iOS 15+ IPA (unsigned)',
     requirements: 'The installer needs git, plus unzip if bun isn’t installed yet, and sets up bun for you. Install and log in to claude, codex and gh for full capability.',
     workflow: 'Say what. Get results.', workflowIntro: 'You hear about results and decisions, and nothing else.',
     steps: [
@@ -72,7 +72,7 @@ export const copy = {
     skip: '跳转到内容', sponsor: '赞助作者', sponsorText: '如果这个项目帮到了你，请赞助我。', sponsorButton: '在 GitHub 上赞助', source: '源码', language: '语言', darkMode: '深色模式', nav: '主导航',
     eyebrow: '你自己的 AI 团队', title: '你的一天，可以是 no-op',
     intro: 'Noop 在你自己的电脑上运行一支由 Claude Code 和 Codex 智能体组成的小团队。它们处理日常工作，依据你以往的决定自行判断，只在真正需要你时才来询问，并附上几个简短的选项。',
-    explore: '了解使用方式', note: '你的机器 · 你的 Cloudflare 账号 · 开源',
+    storeLinks: '下载应用', downloadFor: '下载桌面版', iosCaption: '下载 iPhone 版', iosLabel: '在 App Store 下载 iPhone 版', androidCaption: '下载 APK', androidLabel: '下载 Android 版 APK', desktopAll: '桌面版：', macAppStore: 'Mac 也可从 Mac App Store 安装', note: '你的机器 · 你的 Cloudflare 账号 · 开源',
     illustration: '一张示例决策卡片：团队提出一个问题和三个选项，推荐选项被选中。',
     card: {
       status: '团队工作中 · 3 个运行中', tag: '需要决定', id: 'D-0012', replied: '已回复',
@@ -96,7 +96,7 @@ export const copy = {
     firstNote: '在一台常开的 macOS 或 Linux 机器上运行一次，它会成为主机。macOS 需要保持登录和唤醒，合盖会暂停调度。过程中需要登录一次你的 Cloudflare 账号，免费套餐就够用。',
     moreNote: '随时可以添加机器。它们在线时帮忙，离线时也不会有人等它们。',
     clientNote: '可选：你的 Noop 地址也能直接在浏览器中使用。需要 macOS 14 及以上的 Apple 芯片设备、带 GTK 4.14 及 glibc 2.39 以上的 x86_64 Linux（Ubuntu 24.04 或更新版本），或 x86_64 Windows。再次运行即可更新。',
-    android: 'Android 9+ APK', ios: 'iOS 15+ IPA（未签名）',
+    appStore: 'App Store（iPhone、Mac）', android: 'Android 9+ APK', ios: 'iOS 15+ IPA（未签名）',
     requirements: '安装脚本需要 git（尚未安装 bun 时还需要 unzip），并会自动准备 bun。安装并登录 claude、codex 和 gh 后可使用全部能力。',
     workflow: '说出目标，拿到结果', workflowIntro: '你只会收到结果和需要决定的事，别的都不会打扰你。',
     steps: [

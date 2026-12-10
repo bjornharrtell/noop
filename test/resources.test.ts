@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { allowedParallel, busyShare, canRunHeavy, cleanupLine, diskAlertDue, pressureOf, staleDerivedData } from "../src/resources";
+import { alertStatePath, allowedParallel, busyShare, canRunHeavy, cleanupLine, diskAlertDue, pressureOf, readAlertState, staleDerivedData, writeAlertState } from "../src/resources";
 
 test("busyShare measures the busy fraction of a CPU tick delta", () => {
   expect(busyShare(null, { idle: 100, total: 200 })).toBeNull(); // no baseline
@@ -79,6 +79,41 @@ test("diskAlertDue alerts once, then only after 6h or another 5GB drop", () => {
   expect(diskAlertDue({ at, freeGB: 51 }, at + 6 * 3600_000, 51)).toBe(true); // reminder after 6h
 });
 
+test("the disk alert debounce survives a daemon restart", () => {
+  const dir = mkdtempSync(join(tmpdir(), "noop-disk-alert-"));
+  const p = join(dir, "disk-alert.json");
+  try {
+    expect(readAlertState(p).at).toBe(0); // no file yet: never alerted
+    const alerted = { at: 1_800_000_000_000, freeGB: 21 };
+    writeAlertState(alerted, p);
+    expect(readAlertState(p)).toEqual(alerted);
+    // a fresh daemon (self-update restart) must not page again until 6h have passed
+    expect(diskAlertDue(readAlertState(p), alerted.at + 30 * 60_000, 21)).toBe(false);
+    expect(diskAlertDue(readAlertState(p), alerted.at + 6.1 * 3600_000, 21)).toBe(true); // the 6h reminder still fires
+    writeFileSync(p, "not json");
+    expect(readAlertState(p).at).toBe(0); // a corrupt file degrades to "never alerted"
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// The bug a reviewer caught on the first version of this fix: the state path was hardcoded to ~/.noop, which may
+// not exist on a $NOOP_HOME or legacy ~/.agent-hub install (and two NOOP_HOMEs would share one file), so the write
+// failed silently and every restart alerted again — the very bug the fix targets.
+test("the disk alert state follows the machine-local home, not a hardcoded ~/.noop", () => {
+  const prev = process.env.NOOP_HOME;
+  const home = mkdtempSync(join(tmpdir(), "noop-home-"));
+  try {
+    process.env.NOOP_HOME = home;
+    expect(alertStatePath()).toBe(join(home, "disk-alert.json"));
+    const alerted = { at: 1_800_000_000_000, freeGB: 20 };
+    writeAlertState(alerted); // no explicit path: must land under the machine-local home
+    expect(existsSync(join(home, "disk-alert.json"))).toBe(true);
+    expect(readAlertState()).toEqual(alerted);
+  } finally {
+    if (prev === undefined) delete process.env.NOOP_HOME; else process.env.NOOP_HOME = prev;
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 // The grandchild of the alert bug above: a pass that frees nothing used to journal "nothing big" anyway, 26 times in
 // 8h while free space fell 23GB → 10GB, so the one line that mattered was buried.
 test("cleanupLine stays silent when a pass freed nothing", () => {
@@ -107,9 +142,18 @@ test("judgeScratch keeps open-task, busy, recent and unpushed dirs and removes t
   expect(await judgeScratch("/w/nsh", { ...base, idleDays: 2 })).toBe("keep-recent"); // shared checkout idles longer
   expect(await judgeScratch("/w/nsh", { ...base, idleDays: 8 })).toBe("remove");
   expect(await judgeScratch("/w/t10500-x", { ...base, idleDays: 9, hasWork: async () => true })).toBe("keep-work");
+  // loose files / uncommitted edits of a closed task go once stale; unpushed commits and unnamed dirs stay
+  const files = async () => "files" as const, commits = async () => "commits" as const;
+  const stale = { treeIdleDays: () => 30 };
+  expect(await judgeScratch("/w/T-10500-logs", { ...base, idleDays: 2, hasWork: files })).toBe("keep-work");
+  expect(await judgeScratch("/w/T-10500-logs", { ...base, idleDays: 4, hasWork: files, ...stale })).toBe("remove");
+  expect(await judgeScratch("/w/T-10500-logs", { ...base, idleDays: 5, staleDays: 3, hasWork: files, ...stale })).toBe("remove");
+  expect(await judgeScratch("/w/T-10500-logs", { ...base, idleDays: 9, hasWork: files, treeIdleDays: () => 0.5 })).toBe("keep-work"); // written deep inside
+  expect(await judgeScratch("/w/nsh-T-10500", { ...base, idleDays: 90, hasWork: commits })).toBe("keep-work");
+  expect(await judgeScratch("/w/scratch", { ...base, idleDays: 90, hasWork: files })).toBe("keep-work");
 });
 
-test("reapScratch only removes git checkouts: plain dirs and loose files hold work nothing else has", async () => {
+test("reapScratch keeps fresh plain dirs and loose files, drops stale ones, and never drops unpushed commits", async () => {
   const { reapScratch } = require("../src/resources");
   const { execSync } = require("node:child_process");
   const root = mkdtempSync(join(tmpdir(), "noop-scratch-"));
@@ -129,14 +173,69 @@ test("reapScratch only removes git checkouts: plain dirs and loose files hold wo
     mkdirSync(join(root, "t10502-wrap"));
     git(join(root, "t10502-wrap"), "clone -q ../origin.git repo");
     writeFileSync(join(root, "t10502-wrap", "repo", "edit.txt"), "uncommitted");
-    age(join(root, "t10502-wrap"));
+    age(join(root, "t10502-wrap", "repo", "edit.txt"), join(root, "t10502-wrap", "repo"), join(root, "t10502-wrap"));
     writeFileSync(join(root, "notes.txt"), "x");
     age(join(root, "notes.txt"), join(root, "origin.git"));
-    const res = await reapScratch({ resources: { scratch_dirs: [root] } }, new Set(), true);
+    mkdirSync(join(root, "t10503-wrap"));
+    git(join(root, "t10503-wrap"), "clone -q ../origin.git repo");
+    git(join(root, "t10503-wrap", "repo"), "commit -q --no-gpg-sign --allow-empty -m local");
+    age(join(root, "t10503-wrap"), join(root, "t10503-wrap", "repo"));
+    mkdirSync(join(root, "t10504-deep", "apps"), { recursive: true });
+    git(join(root, "t10504-deep", "apps"), "clone -q ../../origin.git repo");
+    git(join(root, "t10504-deep", "apps", "repo"), "commit -q --no-gpg-sign --allow-empty -m local");
+    for (const p of [join(root, "t10504-deep", "apps", "repo"), join(root, "t10504-deep", "apps"), join(root, "t10504-deep")]) age(p);
+    // 30 days idle is under a 60-day stale threshold: plain dirs and dirty checkouts stay
+    const res = await reapScratch({ resources: { scratch_dirs: [root], scratch_stale_days: 60 } }, new Set(), true);
     expect(res.removed).toBe(1);
     expect(existsSync(clone)).toBe(false); // pushed and clean: safe to reclaim
     expect(existsSync(join(root, "t10501-notes", "credentials.json"))).toBe(true);
     expect(existsSync(join(root, "t10502-wrap", "repo", "edit.txt"))).toBe(true);
     expect(existsSync(join(root, "notes.txt"))).toBe(true);
+    // past the default 3 days they go, except the wrapper holding a commit no remote has
+    const res2 = await reapScratch({ resources: { scratch_dirs: [root] } }, new Set(), true);
+    expect(res2.removed).toBe(3);
+    expect(existsSync(join(root, "notes.txt"))).toBe(false); // loose files at the root go after the stale days too
+    expect(existsSync(join(root, "t10501-notes"))).toBe(false);
+    expect(existsSync(join(root, "t10502-wrap"))).toBe(false);
+    expect(existsSync(join(root, "t10503-wrap", "repo"))).toBe(true);
+    expect(existsSync(join(root, "t10504-deep", "apps", "repo"))).toBe(true);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("gitWork treats broken worktrees as files and merged or closed PR branches as pushed", async () => {
+  const { gitWork, brokenWorktree } = require("../src/resources");
+  const { $ } = require("bun");
+  const root = mkdtempSync(join(tmpdir(), "noop-gitwork-"));
+  try {
+    const remote = join(root, "remote.git"), clone = join(root, "clone");
+    await $`git init -q --bare ${remote}`.quiet();
+    await $`git clone -q ${remote} ${clone}`.quiet();
+    const git = (...a: string[]) => $`git -C ${clone} -c user.name=t -c user.email=t@t ${a}`.quiet();
+    await git("commit", "-q", "--allow-empty", "-m", "base");
+    await git("push", "-q", "origin", "HEAD:main");
+    await git("fetch", "-q");
+    expect(await gitWork(clone, async () => [])).toBe(false);
+    await git("checkout", "-q", "-b", "agent/T-1-x");
+    await git("commit", "-q", "--allow-empty", "-m", "work");
+    const tip = (await git("rev-parse", "HEAD")).stdout.toString().trim();
+    expect(await gitWork(clone, async () => [])).toBe("commits"); // no PR
+    expect(await gitWork(clone, async (_d: string, b: string) => b === "agent/T-1-x" ? [["MERGED", tip]] : [])).toBe(false);
+    expect(await gitWork(clone, async () => [["CLOSED", tip]])).toBe(false);
+    expect(await gitWork(clone, async () => [["MERGED", "f".repeat(40)]])).toBe("commits"); // another PR's head
+    await git("commit", "-q", "--allow-empty", "-m", "after merge");
+    expect(await gitWork(clone, async () => [["MERGED", tip]])).toBe("commits"); // commits made after the PR closed
+    await git("reset", "-q", "--hard", tip);
+    writeFileSync(join(clone, "edit.txt"), "x");
+    expect(await gitWork(clone, async () => [["MERGED", tip]])).toBe("files"); // uncommitted edits still count
+    await git("checkout", "-q", "--detach");
+    rmSync(join(clone, "edit.txt"));
+    expect(await gitWork(clone, async () => [["MERGED", tip]])).toBe("commits"); // detached HEAD has no PR to ask about
+
+    const orphan = join(root, "orphan");
+    mkdirSync(orphan);
+    writeFileSync(join(orphan, ".git"), `gitdir: ${join(root, "gone", ".git", "worktrees", "orphan")}\n`);
+    expect(brokenWorktree(orphan)).toBe(true);
+    expect(brokenWorktree(clone)).toBe(false);
+    expect(await gitWork(orphan, async () => [])).toBe("files");
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

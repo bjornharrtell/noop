@@ -1,7 +1,7 @@
 import { afterAll, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { P, list, readDoc, writeDoc } from "../src/core";
-import { sweepPlatform, alreadyAsked, standingAnswer, cardFor, checkUnrunnable, classify, groupByCause, supervise, type Ctx, type Task } from "../src/supervisor";
+import { sweepPlatform, alreadyAsked, standingAnswer, mergeOpenCards, cardFor, checkUnrunnable, classify, groupByCause, supervise, refreshCardFace, type Ctx, type Task } from "../src/supervisor";
 import { closeDecision, ignoreDecision } from "../src/decisions";
 
 const H = 3_600_000;
@@ -20,8 +20,9 @@ const task = (m: Record<string, string>, folder: "waiting" | "blocked" = "waitin
 // The cards supervise() opens go too: their summary names merge gates (合并), so a later file's search over
 // decisions would find them.
 afterAll(() => {
-  for (const id of ["T-0101", "T-0102", "T-0103", "T-0201", "T-0202", "T-0301"]) for (const f of ["inbox", "waiting"]) rmSync(P("tasks", f, `${id}.md`), { force: true });
+  for (const id of ["T-0101", "T-0102", "T-0103", "T-0201", "T-0202", "T-0301", "T-0811", "T-0812", "T-0821", "T-0822"]) for (const f of ["inbox", "waiting", "blocked"]) rmSync(P("tasks", f, `${id}.md`), { force: true });
   for (const f of ["open", "closed"]) for (const p of list(P("decisions", f))) if (readDoc(p).meta.supervisor_cause) rmSync(p, { force: true });
+  for (const h of ["lb2", "lb3"]) rmSync(P("fleet", "hosts", `${h}.json`), { force: true });
 });
 
 test("young, normally cycling waits are left alone", () => {
@@ -151,6 +152,18 @@ test("supervise(): one card per cause, never twice; answering resumes every task
   expect(readFileSync(P("journal", `${new Date().toLocaleDateString("sv-SE")}.md`), "utf8")).toContain("supervisor ran");
 });
 
+test("supervise(): a pass that changes nothing writes no summary line", () => {
+  mkdirSync(P("journal"), { recursive: true });
+  for (const f of ["waiting", "blocked", "inbox"]) mkdirSync(P("tasks", f), { recursive: true });
+  mkdirSync(P("decisions", "open"), { recursive: true }); mkdirSync(P("decisions", "closed"), { recursive: true });
+  const day = P("journal", `${new Date().toLocaleDateString("sv-SE")}.md`);
+  const lines = () => (existsSync(day) ? readFileSync(day, "utf8") : "").split("\n").filter((l) => l.includes("supervisor ran")).length;
+  const before = lines();
+  const c = supervise({ fleet: {} }, "lb");
+  expect(Object.values(c).every((n) => n === 0)).toBe(true);
+  expect(lines()).toBe(before);
+});
+
 test("standing answer: a platform card the judge sent back or the owner answered A settles the cause", () => {
   const sent = { id: "D-1", supervisor_cause: "platform:os:macos", answered: "2026-11-24T10:00:00Z", answer: "SENT BACK by judge: check the Mac, else A" };
   const owner = { id: "D-2", supervisor_cause: "platform:os:macos", answered: "2026-11-24T12:00:00Z", answer: "A" };
@@ -159,6 +172,87 @@ test("standing answer: a platform card the judge sent back or the owner answered
   expect(standingAnswer("platform:os:macos", [sent])?.id).toBe("D-1");
   expect(standingAnswer("platform:os:macos", [other, { id: "D-4", supervisor_cause: "platform:os:macos", tasks: "T-1" }])).toBeUndefined();
   expect(standingAnswer("slow:lb", [{ ...sent, supervisor_cause: "slow:lb" }])).toBeUndefined(); // only platform/host causes
+});
+
+test("mergeOpenCards: a cause's open stall cards fold into the newest, keeping every task", () => {
+  const a = { id: "D-0100", supervisor_cause: "slow:mbp", tasks: "T-1,T-2", created: "2026-11-10T00:00:00Z" };
+  const b = { id: "D-0200", supervisor_cause: "slow:mbp", tasks: "T-3", created: "2026-11-20T00:00:00Z" };
+  const plat = { id: "D-0201", supervisor_cause: "platform:os:macos", tasks: "T-4", created: "2026-11-21T00:00:00Z" };
+  const menu = { id: "D-0202", kind: "menu", question: "x", created: "2026-11-22T00:00:00Z" };
+  const answered = { id: "D-0199", supervisor_cause: "slow:mbp", tasks: "T-9", created: "2026-11-09T00:00:00Z", answer: "A" };
+  expect(mergeOpenCards([a, b, plat, menu, answered])).toEqual([{ keep: b, drop: [a], tasks: ["T-1", "T-2", "T-3"] }]);
+  expect(mergeOpenCards([plat, menu])).toEqual([]);
+});
+
+test("supervise(): folds open stall cards of one cause into the newest and parks a new stall on the open card", () => {
+  const seen = new Date().toISOString();
+  writeFileSync(P("fleet", "hosts", "lb.json"), JSON.stringify({ ...lin, seen }));
+  writeDoc(P("decisions", "open", "D-0801.md"), { id: "D-0801", task: "T-0801", tasks: "T-0801", agent: "lead", host: "lb", created: "2026-11-01T00:00:00Z", supervisor_cause: "slow:lb", question: "q", options: "A | B" }, "ctx");
+  writeDoc(P("decisions", "open", "D-0802.md"), { id: "D-0802", task: "T-0802", tasks: "T-0802", agent: "lead", host: "lb", created: "2026-11-20T00:00:00Z", supervisor_cause: "slow:lb", question: "q", options: "A | B" }, "ctx");
+  writeDoc(P("tasks", "blocked", "T-0801.md"), { id: "T-0801", title: "t", agent: "lead", claimed_by: "lb", status: "needs_decision", decision: "D-0801", created: "2026-11-01T00:00:00Z" }, "b");
+  writeDoc(P("tasks", "blocked", "T-0802.md"), { id: "T-0802", title: "t", agent: "lead", claimed_by: "lb", status: "needs_decision", decision: "D-0802", created: "2026-11-20T00:00:00Z" }, "b");
+  const t0 = new Date(Date.now() - 10 * H).toISOString();
+  writeDoc(P("tasks", "waiting", "T-0803.md"), { id: "T-0803", title: "new stall", agent: "lead", claimed_by: "lb", created: t0, waiting_on: "slow thing", wait_check: "true" }, "b");
+  supervise({ fleet: {}, supervisor: { max_age_hours: 3 } }, "lb");
+  const gone = readDoc(P("decisions", "closed", "D-0801.md")).meta;
+  expect(gone.superseded_by).toBe("D-0802");
+  expect(gone.answered_by).toBe("system");
+  expect(readDoc(P("tasks", "blocked", "T-0801.md")).meta.decision).toBe("D-0802"); // moved with its card, never resumed
+  expect(readDoc(P("tasks", "blocked", "T-0803.md")).meta.decision).toBe("D-0802"); // new stall attached, no second card
+  expect(readDoc(P("decisions", "open", "D-0802.md")).meta.tasks!.split(",").sort()).toEqual(["T-0801", "T-0802", "T-0803"]);
+  expect(list(P("decisions", "open")).filter((p) => readDoc(p).meta.supervisor_cause === "slow:lb")).toHaveLength(1);
+});
+
+test("refreshCardFace: a card that absorbed tasks states the full count, not the count it was created with", () => {
+  const card = { id: "D-0197", supervisor_cause: "slow:mbp", question: "mbp 上的长时间运行，5 个任务怎么办？" };
+  const body = "## Context\nold face\n\n## Options\n- A: a\n";
+  const tasks = Array.from({ length: 20 }, (_, i) => ({ id: `T-${String(i + 1).padStart(4, "0")}`, title: `t${i + 1}` }));
+  const out = refreshCardFace(card, tasks, body);
+  expect(out.question).toContain("20 个任务怎么办");
+  expect(out.body).toContain("- T-0020 t20"); // newest first
+  expect(out.body).toContain("- T-0009");
+  expect(out.body).not.toContain("- T-0008 "); // only the 12 most recent are listed
+  expect(out.body.match(/^- T-/gm)).toHaveLength(12);
+  expect(out.body).toContain("8"); // "the other 8 stay parked"
+  expect(out.body).toContain("## Options");
+  expect(out.body).not.toContain("old face");
+  // a hand-written body (no generated Context/Options shape) and a question without a count are left alone
+  const plain = refreshCardFace(card, tasks, "ctx");
+  expect(plain.body).toBe("ctx");
+  expect(refreshCardFace({ id: "D-1", question: "q" }, tasks, body).question).toBe("q");
+});
+
+test("supervise(): a card that absorbs a new stall rewrites its face to the full task count", () => {
+  const seen = new Date().toISOString();
+  mkdirSync(P("fleet", "hosts"), { recursive: true });
+  writeFileSync(P("fleet", "hosts", "lb2.json"), JSON.stringify({ ...lin, host: "lb2", caps: ["os:linux", "host:lb2"], seen }));
+  writeDoc(P("decisions", "open", "D-0811.md"), { id: "D-0811", task: "T-0811", tasks: "T-0811", agent: "lead", host: "lb2", created: "2026-11-01T00:00:00Z", supervisor_cause: "slow:lb2", question: "lb2 上的长时间运行，1 个任务怎么办？", options: "A | B" }, "## Context\nold face\n\n## Options\n- A: a\n");
+  writeDoc(P("tasks", "blocked", "T-0811.md"), { id: "T-0811", title: "stuck one", agent: "lead", claimed_by: "lb2", status: "needs_decision", decision: "D-0811", created: "2026-11-01T00:00:00Z" }, "b");
+  const t0 = new Date(Date.now() - 10 * H).toISOString();
+  writeDoc(P("tasks", "waiting", "T-0812.md"), { id: "T-0812", title: "new stall", agent: "lead", claimed_by: "lb2", created: t0, waiting_on: "slow thing", wait_check: "true" }, "b");
+  supervise({ fleet: {}, supervisor: { max_age_hours: 3 } }, "lb2");
+  const card = readDoc(P("decisions", "open", "D-0811.md"));
+  expect(card.meta.tasks).toBe("T-0811,T-0812");
+  expect(card.meta.question).toContain("2 个任务怎么办");
+  expect(card.body).toContain("T-0812 new stall");
+  expect(card.body).toContain("T-0811 stuck one");
+  expect(card.body).not.toContain("old face");
+});
+
+test("supervise(): heals an existing card left with its creation count, and only once", () => {
+  const seen = new Date().toISOString();
+  mkdirSync(P("fleet", "hosts"), { recursive: true });
+  writeFileSync(P("fleet", "hosts", "lb3.json"), JSON.stringify({ ...lin, host: "lb3", caps: ["os:linux", "host:lb3"], seen }));
+  writeDoc(P("decisions", "open", "D-0821.md"), { id: "D-0821", task: "T-0821", tasks: "T-0821,T-0822", agent: "lead", host: "lb3", created: "2026-11-20T00:00:00Z", supervisor_cause: "slow:lb3", question: "lb3 上的长时间运行，5 个任务怎么办？", options: "A | B" }, "## Context\nold face\n\n## Options\n- A: a\n");
+  for (const n of ["T-0821", "T-0822"]) writeDoc(P("tasks", "blocked", `${n}.md`), { id: n, title: n === "T-0821" ? "one" : "two", agent: "lead", claimed_by: "lb3", status: "needs_decision", decision: "D-0821", created: "2026-11-20T00:00:00Z" }, "b");
+  supervise({ fleet: {}, supervisor: { max_age_hours: 3 } }, "lb3");
+  const card = readDoc(P("decisions", "open", "D-0821.md"));
+  expect(card.meta.question).toContain("2 个任务怎么办");
+  expect(card.body).toContain("T-0822 two");
+  expect(card.body).not.toContain("old face");
+  const before = readFileSync(P("decisions", "open", "D-0821.md"), "utf8");
+  supervise({ fleet: {}, supervisor: { max_age_hours: 3 } }, "lb3"); // healed already: no rewrite
+  expect(readFileSync(P("decisions", "open", "D-0821.md"), "utf8")).toBe(before);
 });
 
 test("supervise(): a settled platform cause resumes new tasks with the standing answer instead of a new card, once", () => {

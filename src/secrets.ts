@@ -4,7 +4,7 @@
 // agent runs whose MCP servers name them.
 import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { type SecretInfo, seal, secretProblem, unseal } from "../cloud/src/secrets";
+import { ACCOUNT_SECRET, type SecretInfo, seal, secretProblem, unseal } from "../cloud/src/secrets";
 import { type Cfg, HOME_DIR } from "./core";
 
 const FILE = () => join(HOME_DIR, "secrets.json");
@@ -29,13 +29,25 @@ export async function localSecretPut(cfg: Cfg, name: unknown, value: unknown): P
   return { secrets: localSecretList() };
 }
 
+/** Local server (no Worker): the AI-account credentials the owner's account editor shows (cloud /api/secrets/reveal). */
+export async function localSecretReveal(cfg: Cfg, names: unknown): Promise<{ error: string } | { values: Record<string, string> }> {
+  if (!Array.isArray(names) || names.length > 200 || !names.every((n) => typeof n === "string" && ACCOUNT_SECRET.test(n))) return { error: "AI account credential names only" };
+  const token = String(cfg.server?.token ?? "");
+  const all = readFile(), values: Record<string, string> = {};
+  for (const n of new Set(names as string[])) {
+    const v = all[n] && token ? await unseal(token, n, all[n].sealed) : null;
+    if (v !== null) values[n] = v;
+  }
+  return { values };
+}
+
 let cache: { at: number; values: Record<string, string> } = { at: 0, values: {} };
 const FRESH_MS = 60_000;
 
 /** The shared values, refreshed at most once a minute. A failed fetch keeps the last good set (a short outage must not
  *  drop every MCP server); nothing is ever written to disk on a Worker setup. */
-export async function sharedSecrets(cfg: Cfg, fetcher: typeof fetch = fetch): Promise<Record<string, string>> {
-  if (Date.now() - cache.at < FRESH_MS) return cache.values;
+export async function sharedSecrets(cfg: Cfg, fetcher: typeof fetch = fetch, maxAgeMs = FRESH_MS): Promise<Record<string, string>> {
+  if (Date.now() - cache.at < maxAgeMs) return cache.values;
   const token = String(cfg.server?.token ?? "");
   const url = String(cfg.cloud?.url ?? "").replace(/\/$/, "");
   if (url && token) {

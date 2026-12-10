@@ -1,10 +1,10 @@
 // Resource governor: telemetry, adaptive parallelism, per-agent CPU budgets, automatic disk cleanup.
 // Everything here is deterministic code — agents never decide to delete things on their own.
-import { existsSync, lstatSync, readFileSync, readdirSync, rmSync, statSync, statfsSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, statfsSync, writeFileSync } from "node:fs";
 import { availableParallelism, cpus, freemem, homedir, loadavg, tmpdir, totalmem } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { $ } from "bun";
-import { type Cfg, L, P, journal } from "./core";
+import { type Cfg, L, P, homeDir, journal } from "./core";
 
 export type Stats = {
   cores: number; load1: number; loadRatio: number;
@@ -261,7 +261,9 @@ function cleanupSteps(cfg: Cfg, busyRepos: Set<string>): Step[] {
 
 // ------------------------------------------------------------------ agent scratch checkouts / worktrees
 // Agents put one checkout or `git worktree` per task under ~/.noop/work (formerly ~/.agent-hub/work); nothing ever removed them, so a busy
-// host collected 1000+ directories. Reap the ones whose task is closed, keeping anything that still holds work.
+// host collected 1000+ directories. Reap the ones whose task is closed; loose files and uncommitted edits go after
+// resources.scratch_stale_days (default 3) idle days, unpushed commits never (a branch whose PR is merged or closed is
+// not unpushed: GitHub keeps it).
 
 /** Task ids a scratch dir name refers to: "t10829-prof", "gf-10648", "nsh-T-H0057" → T-10829, T-10648, T-H0057. */
 export function taskIdsInName(name: string): string[] {
@@ -281,39 +283,148 @@ function openTaskIds(): Set<string> {
   return ids;
 }
 
+const ageDaysMs = (ms: number) => ms ? (Date.now() - ms) / 864e5 : Infinity;
+
 /** Newest mtime among the dir and a few files that move whenever someone works in it. */
 function scratchIdleDays(dir: string): number {
   const probes = [dir, join(dir, ".git"), join(dir, ".git", "index"), join(dir, ".git", "HEAD"), join(dir, "target")];
   return Math.min(...probes.filter(existsSync).map(ageDays));
 }
 
-/** A scratch dir still holding work: not a git checkout at all (its files exist nowhere else, and a checkout nested
- *  inside goes unchecked), uncommitted changes, or commits on a local branch no remote has. */
-async function holdsUnpushedWork(dir: string): Promise<boolean> {
-  if (!existsSync(join(dir, ".git"))) return true;
-  const st = await $`git -C ${dir} status --porcelain --untracked-files=normal`.quiet().nothrow();
-  if (st.exitCode !== 0) return true; // can't tell: keep it
-  if (st.stdout.toString().split("\n").some((l) => l.trim() && !/^\?\? (target|node_modules|dist|build)\/?$/.test(l.trim()))) return true;
-  const head = await $`git -C ${dir} log --oneline -1 HEAD --not --remotes`.quiet().nothrow();
-  if (head.stdout.toString().trim()) return true;
-  // only a standalone clone owns its branches; a worktree's other branches belong to the main repo
-  if (lstatSync(join(dir, ".git")).isDirectory()) {
-    const br = await $`git -C ${dir} log --oneline -1 --branches --not --remotes`.quiet().nothrow();
-    if (br.stdout.toString().trim()) return true;
+/** What a scratch dir still holds that exists nowhere else: "commits" on a local branch no remote has (or git could
+ *  not tell), "files" when it is not a git checkout at all (logs, screenshots, throwaway apps; a checkout nested inside
+ *  goes unchecked) or has uncommitted changes, otherwise false. */
+export type ScratchWork = false | "files" | "commits";
+async function holdsUnpushedWork(dir: string): Promise<ScratchWork> {
+  // any checkout inside (a wrapper's repo/, an untracked clone in a checkout) with commits no remote has keeps it all
+  for (const sub of scratchTree(dir).checkouts) if (await gitWork(sub) === "commits") return "commits";
+  if (!existsSync(join(dir, ".git"))) return "files";
+  return gitWork(dir);
+}
+
+const SKIP_TREE = new Set(["node_modules", "target", ".git", "dist", "build"]);
+/** Nested git checkouts and the newest file mtime under a scratch dir (bounded walk; build outputs skipped).
+ *  The newest mtime catches edits deep inside a dir whose top level looks idle. */
+export function scratchTree(dir: string, maxDepth = 6, maxEntries = 50_000): { checkouts: string[]; newestMs: number } {
+  const out = { checkouts: [] as string[], newestMs: 0 };
+  let seen = 0;
+  const walk = (d: string, depth: number) => {
+    let names: string[] = [];
+    try { names = readdirSync(d); } catch { return; }
+    for (const name of names) {
+      if (++seen > maxEntries) return;
+      const p = join(d, name);
+      let st; try { st = lstatSync(p); } catch { continue; }
+      if (st.isSymbolicLink() || SKIP_TREE.has(name)) continue; // git's own probes touch .git; build outputs churn
+      out.newestMs = Math.max(out.newestMs, st.mtimeMs);
+      if (!st.isDirectory()) continue;
+      if (existsSync(join(p, ".git"))) out.checkouts.push(p);
+      if (depth < maxDepth) walk(p, depth + 1);
+    }
+  };
+  walk(dir, 1);
+  return out;
+}
+
+/** A linked worktree whose main repo is gone (its parent scratch clone was reaped, or `git worktree prune` dropped it):
+ *  git cannot read it at all, so it is plain files, not a checkout that might hold commits. */
+export function brokenWorktree(dir: string): boolean {
+  const gitFile = join(dir, ".git");
+  try {
+    if (!lstatSync(gitFile).isFile()) return false;
+    const m = readFileSync(gitFile, "utf8").match(/gitdir:\s*(.+)/);
+    return !!m && !existsSync(resolve(dir, m[1].trim()));
+  } catch { return false; }
+}
+
+/** Finished pull requests a local branch may have been pushed for, as [state, head commit]. A branch named pr-123 /
+ *  pr123 is also checked against PR #123. Only MERGED / CLOSED PRs are returned: GitHub keeps their head commits in
+ *  refs/pull/N/head even after the head branch is deleted. They never change, so they are cached on disk. */
+export type PrHeads = (dir: string, branch: string) => Promise<[string, string][]>;
+const prCachePath = () => join(homeDir(), "scratch-pr-heads.json");
+const ghPrHeads: PrHeads = async (dir, branch) => {
+  const url = (await $`git -C ${dir} remote get-url origin`.quiet().nothrow()).stdout.toString().trim();
+  if (!/github\.com[:/]/.test(url)) return []; // only GitHub has PRs to ask about
+  const key = `${url}#${branch}`;
+  let cache: Record<string, [string, string][]> = {};
+  try { cache = JSON.parse(readFileSync(prCachePath(), "utf8")); } catch {}
+  const prs: { state: string; headRefOid: string }[] = [];
+  const num = branch.match(/^pr-?(\d+)$/i)?.[1];
+  const q = async (args: string[]) => {
+    const r = await $`gh pr ${args} --json state,headRefOid`.cwd(dir).quiet().nothrow();
+    if (r.exitCode !== 0) return;
+    const j = JSON.parse(r.stdout.toString() || "[]");
+    prs.push(...(Array.isArray(j) ? j : [j]));
+  };
+  if (num) await q(["view", num]);
+  await q(["list", "--head", branch, "--state", "all", "--limit", "30"]);
+  const done = prs.filter((p) => p.state === "MERGED" || p.state === "CLOSED").map((p): [string, string] => [p.state, p.headRefOid]);
+  if (done.length) {
+    cache[key] = done;
+    try { writeFileSync(prCachePath(), JSON.stringify(cache)); } catch {}
   }
+  return done.length ? done : cache[key] ?? [];
+};
+
+/** Whether `branch`'s tip is the head commit of a finished PR or an ancestor of one, i.e. all its commits are on
+ *  GitHub. PR state alone is not enough: commits made after the PR closed, or a same-named branch of another PR,
+ *  would be lost. A head commit missing locally proves nothing, so the branch stays unpushed. */
+async function onFinishedPr(dir: string, branch: string, prHeads: PrHeads): Promise<boolean> {
+  for (const [, oid] of await prHeads(dir, branch).catch(() => [] as [string, string][])) {
+    if (!/^[0-9a-f]{40}$/.test(oid)) continue;
+    const r = await $`git -C ${dir} merge-base --is-ancestor ${branch} ${oid}`.quiet().nothrow();
+    if (r.exitCode === 0) return true;
+  }
+  return false;
+}
+
+/** Local branches (or "HEAD" when detached) holding commits no remote has. A worktree only owns its HEAD. */
+async function unpushedBranches(dir: string): Promise<string[] | null> {
+  const ok = async (ref: string) => {
+    const r = await $`git -C ${dir} log --oneline -1 ${ref} --not --remotes`.quiet().nothrow();
+    return r.exitCode !== 0 ? null : !!r.stdout.toString().trim();
+  };
+  const cur = (await $`git -C ${dir} symbolic-ref --quiet --short HEAD`.quiet().nothrow()).stdout.toString().trim();
+  const refs = lstatSync(join(dir, ".git")).isDirectory()
+    ? (await $`git -C ${dir} for-each-ref ${"--format=%(refname:short)"} refs/heads`.quiet().nothrow()).stdout.toString().split("\n").filter(Boolean)
+    : [];
+  const out = new Set<string>();
+  for (const ref of ["HEAD", ...refs]) {
+    const has = await ok(ref);
+    if (has === null) return null;
+    if (has) out.add(ref === "HEAD" ? cur || "HEAD" : ref);
+  }
+  return [...out];
+}
+
+export async function gitWork(dir: string, prHeads: PrHeads = ghPrHeads): Promise<ScratchWork> {
+  if (brokenWorktree(dir)) return "files";
+  const branches = await unpushedBranches(dir);
+  if (branches === null) return "commits"; // can't tell: treat as commits, keep it
+  // Squash-merged PRs leave their commits on no remote once the head branch is deleted; they are not lost work.
+  for (const b of branches) {
+    if (b === "HEAD" || !(await onFinishedPr(dir, b, prHeads))) return "commits";
+  }
+  const st = await $`git -C ${dir} status --porcelain --untracked-files=normal`.quiet().nothrow();
+  if (st.exitCode !== 0) return "commits"; // can't tell: keep it
+  if (st.stdout.toString().split("\n").some((l) => l.trim() && !/^\?\? (target|node_modules|dist|build)\/?$/.test(l.trim()))) return "files";
   return false;
 }
 
 /** Removes a scratch dir; a linked worktree is unregistered from its main repo too. Returns bytes freed. */
 async function removeScratch(dir: string): Promise<number> {
   const size = await sizeOf(dir);
-  const gitFile = join(dir, ".git");
-  if (existsSync(gitFile) && lstatSync(gitFile).isFile()) {
+  // linked worktrees here or nested inside (a wrapper's repo/) are unregistered from their main repo too
+  const commons = new Set<string>();
+  for (const d of [dir, ...scratchTree(dir).checkouts]) {
+    const gitFile = join(d, ".git");
+    if (!existsSync(gitFile) || !lstatSync(gitFile).isFile()) continue;
     const m = readFileSync(gitFile, "utf8").match(/gitdir:\s*(.+)/);
     const common = m ? m[1].trim().replace(/\/worktrees\/[^/]+\/?$/, "") : "";
-    rmSync(dir, { recursive: true, force: true });
-    if (common && existsSync(common)) await $`git --git-dir=${common} worktree prune`.quiet().nothrow();
-  } else rmSync(dir, { recursive: true, force: true });
+    if (common) commons.add(common);
+  }
+  rmSync(dir, { recursive: true, force: true });
+  for (const common of commons) if (existsSync(common)) await $`git --git-dir=${common} worktree prune`.quiet().nothrow();
   return size;
 }
 
@@ -321,15 +432,20 @@ export type ScratchVerdict = "keep-open-task" | "keep-busy" | "keep-recent" | "k
 
 /** Decide one scratch dir. Pure over its inputs apart from the git probe, so the rules are testable. */
 export async function judgeScratch(dir: string, o: { open: Set<string>; busy: Set<string>; idleDays: number; minIdleDays: number;
-  closedIdleDays: number; hasWork?: (d: string) => Promise<boolean> }): Promise<ScratchVerdict> {
+  closedIdleDays: number; staleDays?: number; treeIdleDays?: (d: string) => number; hasWork?: (d: string) => Promise<ScratchWork | boolean> }): Promise<ScratchVerdict> {
   const name = dir.split("/").pop() ?? "";
   if ([...o.busy].some((b) => b === dir || b.startsWith(dir + "/"))) return "keep-busy";
   const ids = taskIdsInName(name);
   if (ids.some((id) => o.open.has(id))) return "keep-open-task";
   // a dir named after a closed task goes after a short grace; an unnamed one (shared per-repo checkout) must idle longer
   if (o.idleDays < (ids.length ? o.closedIdleDays : o.minIdleDays)) return "keep-recent";
-  if (await (o.hasWork ?? holdsUnpushedWork)(dir)) return "keep-work";
-  return "remove";
+  const work = await (o.hasWork ?? holdsUnpushedWork)(dir);
+  if (!work) return "remove";
+  // Loose files and uncommitted edits of a task closed long ago are leftovers (logs, screenshots, throwaway apps,
+  // abandoned edits): keeping them forever left 800+ such dirs on one host. Commits no remote has are kept for good.
+  if (work === "files" && ids.length && o.idleDays >= (o.staleDays ?? 3)
+    && (o.treeIdleDays ?? ((d: string) => ageDaysMs(scratchTree(d).newestMs)))(dir) >= (o.staleDays ?? 3)) return "remove";
+  return "keep-work";
 }
 
 /** Scratch roots: resources.scratch_dirs, default the workspace root ~/.noop/work plus the old ~/.agent-hub/work.
@@ -349,10 +465,17 @@ export async function reapScratch(cfg: Cfg, busyRepos: Set<string>, force = fals
   for (const root of scratchRoots(cfg)) for (const name of readdirSync(root)) {
     const dir = join(root, name);
     try {
-      // symlinks and loose files are not checkouts; a file here exists nowhere else
-      if (name.startsWith(".") || !lstatSync(dir).isDirectory()) continue;
+      // symlinks are left alone
+      if (name.startsWith(".")) continue;
+      const st = lstatSync(dir);
+      if (!st.isDirectory()) {
+        // loose logs/screenshots/patches agents dropped at the root: kept forever, 760 files (2 GB) on one host
+        if (st.isFile() && ageDays(dir) >= (r.scratch_stale_days ?? 3)) { res.bytes += st.size; rmSync(dir, { force: true }); res.removed++; }
+        else res.kept++;
+        continue;
+      }
       const v = await judgeScratch(dir, { open, busy: busyRepos, idleDays: scratchIdleDays(dir),
-        minIdleDays: r.scratch_idle_days ?? 7, closedIdleDays: r.scratch_closed_task_days ?? 1 });
+        minIdleDays: r.scratch_idle_days ?? 7, closedIdleDays: r.scratch_closed_task_days ?? 1, staleDays: r.scratch_stale_days ?? 3 });
       if (v !== "remove") { res.kept++; continue; }
       res.bytes += await removeScratch(dir);
       res.removed++;
@@ -364,8 +487,30 @@ export async function reapScratch(cfg: Cfg, busyRepos: Set<string>, force = fals
 let lastCleanup = 0;
 
 // Debounce the low-disk alert: no point paging the owner every 30 min about a disk that is not getting worse
-// (observed: 12 identical alerts in 6h, each having freed 0.0GB).
-let lastDiskAlert = { at: 0, freeGB: Infinity };
+// (observed: 12 identical alerts in 6h, each having freed 0.0GB). The last alert is kept on disk, local to this
+// machine: an in-memory value restarted at "never alerted" after every self-update restart, so a host that stays
+// below the threshold paged the owner once per restart (48 restarts and 74 disk alerts in about a day on one host;
+// the daemon log shows a self-update restart followed by one more alert every time).
+// The path follows the machine-local home ($NOOP_HOME, else the legacy ~/.agent-hub), not a hardcoded ~/.noop that
+// may not exist on such an install — resolved per call, so it matches HOME_DIR and stays testable.
+export const alertStatePath = () => join(homeDir(), "disk-alert.json");
+/** The persisted last low-disk alert; a missing or corrupt file means "never alerted". */
+export function readAlertState(path = alertStatePath()): { at: number; freeGB: number } {
+  try {
+    const v = JSON.parse(readFileSync(path, "utf8"));
+    if (typeof v?.at === "number" && typeof v?.freeGB === "number") return v;
+  } catch {}
+  return { at: 0, freeGB: Infinity };
+}
+export function writeAlertState(v: { at: number; freeGB: number }, path = alertStatePath()): void {
+  try {
+    mkdirSync(dirname(path), { recursive: true });
+    const tmp = `${path}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify(v));
+    renameSync(tmp, path); // atomic: a crash mid-write leaves the old file readable, not a half-written one
+  } catch {}
+}
+let lastDiskAlert: { at: number; freeGB: number } | null = null;
 
 /** Re-alert when never alerted, 6h since the last one, or free space dropped another 5GB. Pure, so it is testable. */
 export function diskAlertDue(prev: { at: number; freeGB: number }, now: number, freeGB: number, everyMs = 6 * 3600_000, dropGB = 5): boolean {
@@ -409,15 +554,17 @@ export async function ensureDisk(cfg: Cfg, host: string, busyRepos: Set<string>,
   let total = 0;
   for (const step of cleanupSteps(cfg, busyRepos)) {
     const freed = await step.run().catch(() => 0);
-    total += freed;
+    total += Math.max(0, freed); // a step can measure a negative delta when something grew mid-pass; never report "freed -0.3GB"
     if (freed > 1e8) lines.push(`${step.name}: ${gb(freed)}GB`);
     s = sample(cfg);
     if (!low(s)) break;
   }
   const msg = cleanupLine(total, lines, s.diskFreeGB);
   if (msg) journal(host, msg);
+  lastDiskAlert ??= readAlertState(); // a fresh daemon (self-update restart) resumes the 6h debounce instead of alerting again
   if (low(s) && diskAlertDue(lastDiskAlert, Date.now(), s.diskFreeGB)) {
     lastDiskAlert = { at: Date.now(), freeGB: s.diskFreeGB };
+    writeAlertState(lastDiskAlert);
     const why = await cleanupBlindSpot(cfg).catch(() => null);
     await alert(L(`⚠️ ${host} is still low on disk: ${s.diskFreeGB}GB free (${s.diskFreePct}%) after automatic cleanup freed ${gb(total)}GB`
       + `${why ? `; ${why.en}` : ""}. Needs your attention.`,

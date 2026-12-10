@@ -38,3 +38,13 @@ test("a restart is bridged by a timed block that outlives the service", () => {
   expect(bridgeCommand(120, "linux", (p) => p === "/usr/bin/systemd-inhibit")![0]).toBe("/usr/bin/systemd-inhibit");
   expect(bridgeCommand(120, "linux", () => false)).toBeUndefined();
 });
+
+test("Windows holds SetThreadExecutionState in a helper that ends with the daemon", () => {
+  const [hold] = awakeCommands(42, "win32");
+  expect(hold.how).toBe("SetThreadExecutionState");
+  expect(hold.cmd[0]).toBe("powershell.exe");
+  const script = hold.cmd.at(-1)!;
+  expect(script).toContain("SetThreadExecutionState([uint32]2147483649)"); // ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+  expect(script.endsWith("Wait-Process -Id 42")).toBe(true);
+  expect(bridgeCommand(120, "win32")!.at(-1)!.endsWith("Start-Sleep -Seconds 120")).toBe(true);
+});

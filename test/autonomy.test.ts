@@ -55,6 +55,25 @@ test("open batch with stale tasks is closed and rebuilt (no deadlock)", async ()
   expect(core.precedents()).not.toContain("P-0001");
 });
 
+test("a pick whose task left the queue before the answer is recorded on the card, not dropped silently", async () => {
+  task("proposed", "T-0001", "routine:pr-review");
+  task("proposed", "T-0002", "routine:pr-review");
+  task("proposed", "T-0003", "routine:pr-review");
+  await A.proposeBatch(cfg, "pc");
+  expect(readDoc(P("decisions", "open", "P-0001.md")).meta.items).toBe("T-0001,T-0002,T-0003");
+  // T-0001 is approved by another batch (moved to inbox); T-0003 is superseded by a newer routine copy
+  writeDoc(P("tasks", "inbox", "T-0001.md"), { id: "T-0001", title: "t T-0001", agent: "lead", source: "approved:routine:pr-review", created: ago(60) }, "body");
+  writeDoc(P("tasks", "rejected", "T-0003.md"), { id: "T-0003", title: "t T-0003", agent: "lead", source: "routine:pr-review", approval: "superseded:T-0009", created: ago(60) }, "body");
+  rmSync(P("tasks", "proposed", "T-0001.md"));
+  rmSync(P("tasks", "proposed", "T-0003.md"));
+  expect(A.resolveProposals("P-0001", "1,2,3", "owner(chat)")).toBe(true);
+  const closed = readDoc(P("decisions", "closed", "P-0001.md"));
+  expect(closed.body).toContain("T-0001（inbox）"); // where the picked task went, so the pick is not lost silently
+  expect(closed.body).toContain("T-0003（rejected · superseded:T-0009）"); // and what replaced it
+  expect(files("tasks", "inbox")).toEqual(["T-0001.md", "T-0002.md"]); // T-0002 was approved by this answer
+  expect(files("tasks", "proposed")).toEqual([]);
+});
+
 test("an unanswered batch stopped at nine never hides proposals that arrived later", async () => {
   // the owner ignores the menu: nine proposals go out and stay unanswered
   for (let i = 1; i <= 9; i++) task("proposed", `T-000${i}`, "followup:T-0000");
@@ -316,6 +335,10 @@ test("read-only routines skip approval at onboarding; others and followups stay 
   expect(A.needsApproval(cfg, "followup:T-0001")).toBe(true);
   expect(A.needsApproval({ ...cfg, autonomy: { level: "onboarding", auto_routines: ["pr-review"] } }, "routine:pr-review")).toBe(false);
   expect(A.needsApproval(cfg, "routine:daily-report")).toBe(false); // housekeeping unchanged
+  expect(A.needsApproval(cfg, "routine:evolve-deep")).toBe(false); // weekly deep evolution is housekeeping too
+  expect(A.needsApproval(cfg, "routine:learn")).toBe(false);
+  expect(A.needsApproval(cfg, "routine:evolve-x")).toBe(true); // a prefix alone must not bypass approval
+  expect(A.needsApproval(cfg, "routine:daily-report-drafts")).toBe(true);
 });
 
 test("ids: non-primary hosts are tagged, primary skips ids taken in any state", () => {
@@ -396,4 +419,63 @@ test("a read-only or auto routine is never reported as waiting for approval", ()
   expect(A.routinesAwaitingApproval(cfg)).toEqual([]);
   const auto = { autonomy: { level: "onboarding", auto_routines: ["uptime-watch"] }, routine: cfg.routine };
   expect(A.routinesAwaitingApproval(auto)).toEqual([]);
+});
+
+// 1119 uptime-watch copies parked on D-0001: answering it would start 1119 runs of the same pass. Only the newest wakes.
+const parked = (id: string, extra: Record<string, string>) =>
+  writeDoc(P("tasks", "waiting", `${id}.md`), { id, title: `t ${id}`, agent: "ops-watcher", source: "routine:uptime-watch",
+    host: "mac", waiting_on: "D-0001", wait_kind: "decision", created: ago(60), ...extra }, "body");
+
+test("of several copies of one routine parked on the same wait, only the newest is not superseded", () => {
+  parked("T-0501", { created: ago(300) });
+  parked("T-0502", { created: ago(200) });
+  parked("T-0503", { created: ago(100) });
+  const newest = A.newestParkedCopies();
+  const meta = (id: string) => readDoc(P("tasks", "waiting", `${id}.md`)).meta;
+  expect(A.newerParkedCopy(meta("T-0501"), newest)).toBe("T-0503");
+  expect(A.newerParkedCopy(meta("T-0502"), newest)).toBe("T-0503");
+  expect(A.newerParkedCopy(meta("T-0503"), newest)).toBe("");
+  expect(A.newerParkedCopy(meta("T-0501"))).toBe("T-0503"); // default reads the index itself
+});
+
+test("a parked copy waiting on something else, for another host or routine, or not a routine is not superseded", () => {
+  parked("T-0511", { created: ago(300) });
+  parked("T-0512", { created: ago(100), waiting_on: "D-0002" }); // different wait
+  parked("T-0513", { created: ago(100), host: "linux" }); // different host
+  parked("T-0514", { created: ago(100), source: "routine:pr-review" }); // different routine
+  const newest = A.newestParkedCopies();
+  expect(A.newerParkedCopy(readDoc(P("tasks", "waiting", "T-0511.md")).meta, newest)).toBe("");
+
+  // non-routine sources and empty waits are never grouped, even with a newer identical copy
+  parked("T-0521", { created: ago(300), source: "followup:T-0001" });
+  parked("T-0522", { created: ago(100), source: "followup:T-0001" });
+  parked("T-0523", { created: ago(300), source: "routine:macos-check", waiting_on: "" });
+  parked("T-0524", { created: ago(100), source: "routine:macos-check", waiting_on: "" });
+  const again = A.newestParkedCopies();
+  expect(A.newerParkedCopy(readDoc(P("tasks", "waiting", "T-0521.md")).meta, again)).toBe("");
+  expect(A.newerParkedCopy(readDoc(P("tasks", "waiting", "T-0523.md")).meta, again)).toBe("");
+});
+
+test("an approved routine copy counts as the same routine as an unapproved one", () => {
+  parked("T-0531", { created: ago(300), source: "approved:routine:uptime-watch" });
+  parked("T-0532", { created: ago(100) });
+  expect(A.newerParkedCopy(readDoc(P("tasks", "waiting", "T-0531.md")).meta)).toBe("T-0532");
+  // and the other way round: a newer approved copy supersedes an older plain one
+  parked("T-0533", { created: ago(50), source: "approved:routine:uptime-watch" });
+  expect(A.newerParkedCopy(readDoc(P("tasks", "waiting", "T-0532.md")).meta)).toBe("T-0533");
+});
+
+test("a retired parked copy moves to tasks/rejected as superseded and metrics count it as system_superseded", async () => {
+  parked("T-0541", { created: ago(300), wake_at: ago(1), status: "waiting" });
+  parked("T-0542", { created: ago(100) });
+  A.retireParkedCopy(P("tasks", "waiting", "T-0541.md"), "T-0542");
+  expect(files("tasks", "waiting")).toEqual(["T-0542.md"]);
+  const { meta, body } = readDoc(P("tasks", "rejected", "T-0541.md"));
+  expect(meta.approval).toBe("superseded:T-0542");
+  expect(meta.wake_at).toBeUndefined();
+  expect(meta.status).toBeUndefined();
+  expect(meta.source).toBe("routine:uptime-watch");
+  expect(body).toContain("superseded by T-0542");
+  const M = await import("../src/metrics");
+  expect(M.computeMetrics(7).rejected_task_reasons.system_superseded).toBe(1);
 });

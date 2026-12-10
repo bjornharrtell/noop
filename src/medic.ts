@@ -7,7 +7,7 @@ import { codexMessages } from "./codex-output";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { arch, homedir, platform, release } from "node:os";
 import { join } from "node:path";
-import { type Cfg, CODE, L, DATA, hostName, HOME_DIR } from "./core";
+import { type Cfg, CODE, L, DATA, hostName, HOME_DIR, promptStdin, unshim } from "./core";
 
 const STATE = join(HOME_DIR, "medic.json");
 const LOGDIR = join(HOME_DIR, "medic");
@@ -46,7 +46,7 @@ ${ctx}
   re-running \`bun install\`, \`hub init\`/\`hub install\`, restarting the noop service (named agent-hub on older installs), clearing broken local state under ~/.noop (not ~/.noop/data, sync.json or noop.toml).
 - Environment problems you cannot fix without the owner (sudo, logging in, 2FA, network/VPN) → do not hack around them; say exactly which one command the owner should run.
 - Verify: \`cd ${CODE} && bun test\` must pass, then re-run the failing step and show it works.
-- If you changed framework code: make the change in a separate git worktree (\`git worktree add\`) on a new branch \`medic/<yyyymmdd>-<slug>\` — never switch the branch of ${CODE} itself, it is the running install and must stay on main — with a clear message and trailer \`Agent: medic\`${canPush ? `, push it, and open a PR (\`gh pr create --fill\`) so all machines get the fix after the owner merges; keep the fix applied locally meanwhile.` : ". Do not push (push disabled on this host)."}
+- If you changed framework code: make the change in a separate git worktree (\`git worktree add ~/.noop/work/medic-<slug>\`, never under /tmp or /private/tmp: a reboot or cleanup deletes it) on a new branch \`medic/<yyyymmdd>-<slug>\` — never switch the branch of ${CODE} itself, it is the running install and must stay on main — with a clear message and trailer \`Agent: medic\`${canPush ? `, push it, and open a PR (\`gh pr create --fill\`) so all machines get the fix after the owner merges; keep the fix applied locally meanwhile (the next self-update replaces it; it keeps a patch under ~/.noop/update-discarded).` : ". Do not push (push disabled on this host)."}
 - Never: force-push, touch main directly, delete ~/.noop/data or the Worker's files, print secrets.
 
 End with one \`\`\`json block: {"fixed": true|false, "summary": "...", "owner_action": "command or empty", "pr": "url or empty"}`;
@@ -68,7 +68,9 @@ export async function medic(problem: string, cfg: Cfg, opts: { auto?: boolean; k
     ? ["claude", "-p", "--output-format", "text", "--permission-mode", "bypassPermissions", "--disallowedTools", "Bash(git push --force:*)", "Bash(git push -f:*)", "Bash(rm -rf /:*)", "Bash(rm -rf ~:*)"]
     : ["codex", "exec", "--json", "--skip-git-repo-check", "--approve-for-me", "-c", "sandbox_workspace_write.network_access=true", "-"];
   console.error(`🩺 medic (${cli}) is looking at: ${problem.split("\n")[0].slice(0, 120)}`);
-  const p = Bun.spawn(cmd, { cwd: CODE, stdin: new Blob([prompt]), stdout: "pipe", stderr: "pipe", env: { ...process.env, HUB_NO_MEDIC: "1" } });
+  const input = promptStdin(prompt);
+  const p = Bun.spawn(unshim(cmd), { cwd: CODE, stdin: input.stdin, stdout: "pipe", stderr: "pipe", env: { ...process.env, HUB_NO_MEDIC: "1" } });
+  input.done();
   const timer = setTimeout(() => p.kill(), (cfg.medic?.timeout_minutes ?? 30) * 60_000);
   const [raw, err] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
   const out = cli === "codex" ? codexMessages(raw) : raw;

@@ -7,26 +7,29 @@
 //   POST /api/messages {text, reply_to?, attachments?}  → owner message: answers D-/P-/L- ids, otherwise becomes a task for `lead`
 //   POST /api/uploads (multipart file)    → { url }   (the owner's images for a message: image/*, ≤ 10 MB)
 //   GET  /api/status                      → queue, decisions, hosts, accounts
+//   POST /api/slack/check                → Settings → Slack → Check: tokens, scopes and channels, asked of Slack
 //   POST /api/fleet/update               → every machine updates to the latest code; the designated host redeploys the cloud
 //   POST /api/media (multipart file)      → { url }   (workers upload screenshots/recordings here)
 //   GET  /media/<file>                    → attachment
 //   GET  /api/files/list?prefix=  · GET /api/files/read?path=   → read-only rules & memory (same shape as the Worker)
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { gradeOf } from "../app/grading";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import type { ServerWebSocket } from "bun";
 import { type AccountInfo, type AuthMode, AUTH_FILE, accountsInfo, validMode } from "./accounts";
 import { cliCommand, startModel } from "./runner";
-import { type Cfg, DATA, JOURNAL_DAY, L, P, _commitPush, _pull, hm, isEnglish, allowedClis, hostName, hostPriority, locked, list, loadConfig, onlineHosts, readDoc, UPDATE_REQUEST } from "./core";
+import { type Cfg, DATA, JOURNAL_DAY, L, P, _commitPush, _pull, hm, isEnglish, allowedClis, hostName, hostPriority, ownerTags, TAG_GLOSSARY, locked, list, loadConfig, onlineHosts, readDoc, UPDATE_REQUEST } from "./core";
 import { mediaResponse, ownerAttachments, sniffImage, uploadId, uploadProblem } from "../cloud/src/uploads";
 import { timingSafeEqual } from "node:crypto";
 import { readable, validPath } from "../cloud/src/files";
+import { dismissVerify, insights } from "./insights";
 import { channelDigest, channelsView, parseTaskBody, taskHistory, taskInfo } from "../cloud/src/tools";
 import { channels, updateChannel } from "./channels";
 import { localStore } from "./brain";
+import { type Brief, briefFeedback } from "./briefing";
 import { ensureWebClient } from "./webclient";
-import { localSecretList, localSecretPut } from "./secrets";
+import { localSecretList, localSecretPut, localSecretReveal } from "./secrets";
+import { checkSlack, OLD_MARK, SLACK_MANIFEST, slackOn, slackStatus } from "./slack";
 import { type McpServer, mcpProblem, mcpServers } from "../app/mcp-servers";
 
 export type Event = {
@@ -36,6 +39,8 @@ export type Event = {
   thread?: boolean;
   /** Said in a channel (its slug): shown in that channel only, never in the main chat. */
   channel?: string;
+  /** In the owner's Briefing (src/briefing.ts): why this conclusion is worth reading. */
+  brief?: Brief;
 };
 
 export const MEDIA = join(DATA, "..", "media");
@@ -140,18 +145,30 @@ export async function uploadMedia(path: string, cfg: Cfg): Promise<string | null
   if (!url) return null;
   const fd = new FormData();
   fd.append("file", Bun.file(path), basename(path));
-  const r = await fetch(`${url.replace(/\/$/, "")}/api/media`, { method: "POST", body: fd, headers: { Authorization: `Bearer ${cfg.server?.token}` } }).catch(() => null);
-  return r?.ok ? ((await r.json()) as any).url : null;
+  try {
+    const r = await fetch(`${url.replace(/\/$/, "")}/api/media`, { method: "POST", body: fd, headers: { Authorization: `Bearer ${cfg.server?.token}` } });
+    if (!r.ok) { console.error(`uploadMedia ${url}: HTTP ${r.status}`); return null; }
+    return ((await r.json()) as any).url;
+  } catch (e) {
+    console.error(`uploadMedia ${url}: ${e}`);
+    return null;
+  }
 }
 
 /** Workers forward events to the primary so the chat timeline is complete. */
 export async function forwardEvent(e: Omit<Event, "id" | "ts">, cfg: Cfg) {
   const url = cfg.server?.url;
   if (!url) return false;
-  const r = await fetch(`${url.replace(/\/$/, "")}/api/events`, {
-    method: "POST", body: JSON.stringify(e), headers: { Authorization: `Bearer ${cfg.server?.token}`, "Content-Type": "application/json" },
-  }).catch(() => null);
-  return !!r?.ok;
+  try {
+    const r = await fetch(`${url.replace(/\/$/, "")}/api/events`, {
+      method: "POST", body: JSON.stringify(e), headers: { Authorization: `Bearer ${cfg.server?.token}`, "Content-Type": "application/json" },
+    });
+    if (!r.ok) { console.error(`forwardEvent ${url}: HTTP ${r.status}`); return false; }
+    return true;
+  } catch (e) {
+    console.error(`forwardEvent ${url}: ${e}`);
+    return false;
+  }
 }
 
 /** The last journal lines, for each task's timeline. */
@@ -187,7 +204,7 @@ export function taskView(path: string, state: string, log: string[]) {
   const needs = state === "inbox" && m.parked && m.requires ? String(m.requires) : undefined;
   if (needs) state = "nohost";
   return { id: m.id, title: m.title, agent: m.agent, host: m.claimed_by, state, needs, waiting_on: m.waiting_on, wake_at: m.wake_at, started: m.started, created: m.created, cli: m.cli_used, model: m.model,
-    finished: m.finished, updated: m.finished ?? m.started ?? m.created, attempt: m.attempt, decision: m.decision, grade: gradeOf(m, false), request, runs, steps };
+    finished: m.finished, updated: m.finished ?? m.started ?? m.created, attempt: m.attempt, decision: m.decision, request, runs, steps };
 }
 
 type TaskView = ReturnType<typeof taskView>;
@@ -247,7 +264,7 @@ export function status() {
 }
 
 // ---------------------------------------------------------------- settings (UI-adjustable, shared via data repo)
-const SETTABLE = ["clis", "autonomy", "routines", "host", "idle", "judge", "resources", "notify_prefs", "commands", "media_days", "mcp_servers", "fleet"]; // whitelisted (fleet: only host_priority) top-level keys
+const SETTABLE = ["clis", "autonomy", "routines", "host", "idle", "judge", "resources", "notify_prefs", "commands", "media_days", "mcp_servers", "fleet", "slack", "claude_accounts"]; // claude_accounts: { <account>: { label, priority, enabled } }; whitelisted (fleet: only host_priority and host_tags; slack: only its rules, never a token) top-level keys
 
 /** What an agent is for, from its profile's first line: "# Name (中文名) — what it does". */
 /** Chinese titles and one-liners for the built-in roles (a profile's own Chinese "(标题)" and text still win where present). */
@@ -301,6 +318,22 @@ const ROUTINE_DESC: Record<string, string> = {
 const routineDesc = (r: any) =>
   String((isEnglish() ? (r.builtin ? undefined : r.desc) : r.desc ?? ROUTINE_DESC[r.name]) ?? String(r.prompt ?? "").split(/(?<=[.。])\s/)[0].slice(0, 120)).trim() || undefined;
 
+/** The Slack rules the app may set: tokens are shared keys (Settings → Slack), never settings that sync. `full` fills
+ *  in the defaults for the view. */
+function slackRules(v: any, full = false) {
+  const o: Record<string, unknown> = {};
+  if (full) o.enabled = slackOn(v);
+  else if (typeof v?.enabled === "boolean") o.enabled = v.enabled;
+  if (Array.isArray(v?.channels)) o.channels = v.channels.map(String).filter((c: string) => /^[A-Z0-9]{6,15}$/.test(c)).slice(0, 50);
+  else if (full) o.channels = [];
+  if (Number.isFinite(Number(v?.daily_limit)) && v?.daily_limit !== undefined) o.daily_limit = Math.max(0, Math.min(50, Math.round(Number(v.daily_limit))));
+  else if (full) o.daily_limit = 10;
+  // empty = Noop's own signature (src/slack.ts `signature`); the old default mark reads as empty
+  if (typeof v?.signature === "string") o.signature = v.signature === OLD_MARK ? "" : v.signature.slice(0, 120);
+  else if (full) o.signature = "";
+  return o;
+}
+
 export function settingsView() {
   const cfg = loadConfig();
   const agents = readdirSync(P("agents"), { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name);
@@ -312,17 +345,37 @@ export function settingsView() {
       routines: (cfg.routine ?? []).map((r: any) => ({ name: r.name, desc: routineDesc(r), every: r.every, agent: r.agent, enabled: r.enabled !== false })),
       max_parallel: cfg.host?.max_parallel ?? null,
       media_days: mediaDays(cfg),
-      hosts: knownHosts().map((host) => ({ host, priority: hostPriority(cfg, host), primary: host === primaryHost(cfg) })),
+      slack: { ...slackStatus(), rules: slackRules(cfg.slack ?? {}, true), manifest: SLACK_MANIFEST },
+      hosts: knownHosts().map((host) => ({ host, priority: hostPriority(cfg, host), primary: host === primaryHost(cfg), tags: ownerTags(cfg, host), caps: beatCaps(host) })),
+      tag_glossary: TAG_GLOSSARY,
     },
-    options: { clis: [["claude"], ["codex", "claude"], ["claude", "codex"], ["codex"]], autonomy: ["onboarding", "assisted", "autonomous"] },
+    options: { clis: [["claude"], ["codex", "claude"], ["claude", "codex"], ["codex"], ["agy", "claude"], ["claude", "agy"], ["agy"]], autonomy: ["onboarding", "assisted", "autonomous"] },
   };
 }
 
 let settingsHook: ((summary: string) => Promise<void>) | null = null;
 export const onSettingsSaved = (fn: (summary: string) => Promise<void>) => { settingsHook = fn; };
 
+/** The caps a machine last reported in its heartbeat (detected and owner tags included). */
+const beatCaps = (host: string): string[] => { try { return JSON.parse(readFileSync(P("fleet", "hosts", `${host}.json`), "utf8")).caps ?? []; } catch { return []; } };
 /** Every machine that has ever sent a heartbeat (fleet/hosts/<host>.json), online or not. */
 const knownHosts = () => (existsSync(P("fleet", "hosts")) ? readdirSync(P("fleet", "hosts")).filter((f) => f.endsWith(".json")).map((f) => f.slice(0, -5)).sort() : []);
+
+/** Only a short label, a bounded integer priority and an on/off switch per account name; null clears that field (or the whole entry). */
+export function accountPrefsPatch(v: unknown): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [n, p] of Object.entries(v && typeof v === "object" && !Array.isArray(v) ? v : {})) {
+    if (!/^[a-z0-9_.-]{1,40}$/.test(n)) continue;
+    const e: Record<string, unknown> = {};
+    const x = (p ?? {}) as Record<string, unknown>;
+    if (typeof x.label === "string") e.label = x.label.trim().slice(0, 40);
+    if (x.priority === null) e.priority = 0;
+    else if (x.priority !== undefined && Number.isFinite(Number(x.priority))) e.priority = Math.max(-99, Math.min(99, Math.round(Number(x.priority))));
+    if (typeof x.enabled === "boolean") e.enabled = x.enabled;
+    out[n] = e;
+  }
+  return out;
+}
 
 export async function saveSettings(patch: Record<string, unknown>) {
   const cur = existsSync(P("settings.json")) ? JSON.parse(readFileSync(P("settings.json"), "utf8")) : {};
@@ -333,12 +386,19 @@ export async function saveSettings(patch: Record<string, unknown>) {
   };
   const clean = Object.fromEntries(Object.entries(patch).filter(([k]) => SETTABLE.includes(k)));
   if ("fleet" in clean) {
-    // only the machine priority is set from the app; other [fleet] keys (primary, …) stay in config.toml
-    const table = (clean.fleet as any)?.host_priority;
-    const prio: Record<string, number> = {};
+    // only the machine priority and tags are set from the app; other [fleet] keys (primary, …) stay in config.toml
+    const table = (clean.fleet as any)?.host_priority, tagTable = (clean.fleet as any)?.host_tags;
+    const prio: Record<string, number> = {}, tags: Record<string, string[]> = {};
     for (const [h, v] of Object.entries(table && typeof table === "object" ? table : {})) if (/^[\w.-]+$/.test(h) && Number.isFinite(Number(v))) prio[h] = Math.max(-99, Math.min(99, Math.round(Number(v))));
-    if (Object.keys(prio).length) clean.fleet = { host_priority: prio }; else delete clean.fleet;
+    // a tag list replaces that machine's list; host:/os:/arch:/cli: are facts, not tags
+    for (const [h, v] of Object.entries(tagTable && typeof tagTable === "object" ? tagTable : {})) if (/^[\w.-]+$/.test(h)) tags[h] = ownerTags({ fleet: { host_tags: { [h]: v } } }, h).filter((t) => !/^-?(host|os|arch|cli):/.test(t)).slice(0, 20);
+    const fleet: Record<string, unknown> = {};
+    if (Object.keys(prio).length) fleet.host_priority = prio;
+    if (Object.keys(tags).length) fleet.host_tags = tags;
+    if (Object.keys(fleet).length) clean.fleet = fleet; else delete clean.fleet;
   }
+  if ("slack" in clean) clean.slack = slackRules(clean.slack);
+  if ("claude_accounts" in clean) clean.claude_accounts = accountPrefsPatch(clean.claude_accounts);
   if ("mcp_servers" in clean) {
     // the whole list replaces the saved one. The app checks each entry first; here an entry that still fails
     // (a literal secret above all: the data repo syncs through the cloud) is left out rather than failing the save,
@@ -379,7 +439,7 @@ export async function updateFleet(): Promise<string> {
  *  reads before picking an account, so the switch reaches it with its next pull. */
 export async function setHostAuth(host: unknown, cli: unknown, mode: unknown): Promise<string> {
   if (typeof host !== "string" || !/^[\w.-]{1,64}$/.test(host)) return "host required";
-  if (cli !== "claude" && cli !== "codex") return "cli must be claude or codex";
+  if (cli !== "claude" && cli !== "codex" && cli !== "agy") return "cli must be claude, codex or agy";
   if (!validMode(mode)) return "mode must be auto, oauth, api or an account name";
   await locked(async () => {
     await _pull().catch(() => {});
@@ -471,14 +531,28 @@ export async function handleOwnerMessage(
   const answer = (m ? m[2] : text).trim();
   // a proposals card takes item numbers, all or none; words ("just the docs one", "1 no 2 yes") go to the brain, which sees the items
   const words = !!ownerTask && !!id?.startsWith("P-") && !/^(all|none)\b|^[\d\s,，]+$/i.test(answer);
-  if (id && !words) {
+  if (id && !words && !wordsToAnsweredCard(id, answer)) {
     enqueue({ id, answer, source: "chat" });
     if (id.startsWith("D-")) lastAnswer = { id, at: Date.now() };
+  } else if (ownerTask && id?.startsWith("D-") && !words) {
+    // words to a card that is already answered (a reply on an old card, or "D-0001 <sentence>"): not an answer, a new
+    // message about that card's work. As an answer it was dropped ("already answered"), and the owner's request with it.
+    await ownerTask(answer, { reply: id, sentAt: att.sentAt, ...(att.channel ? { channel: att.channel } : {}) });
   } else if (ownerTask) {
     // everything else goes to the chat brain: it answers, looks things up, and creates or adjusts work through the tools
     const answered = !words && !noAmend && !replyTask && lastAnswer && Date.now() - lastAnswer.at < AMEND_MS ? lastAnswer.id : undefined;
     await ownerTask(words ? `${id} ${answer}` : text, { reply: replyTask, answered, sentAt: att.sentAt, thread: !!(att.thread && replyTask), ...(att.channel ? { channel: att.channel } : {}) });
   }
+}
+
+/** The card was answered already and `text` is more than that answer again (a bare letter, the same words, 忽略):
+ *  the owner is saying something new, which must reach the brain instead of being ignored as a duplicate answer. */
+export function wordsToAnsweredCard(id: string, text: string): boolean {
+  if (!id.startsWith("D-") || existsSync(P("decisions", "open", `${id}.md`))) return false;
+  const closed = P("decisions", "closed", `${id}.md`);
+  if (!existsSync(closed)) return false; // unknown here (not synced yet): the tick decides
+  const t = text.trim(), was = String(readDoc(closed).meta.answer ?? "").trim();
+  return !!t && !/^[A-Za-z]$/.test(t) && t !== "忽略" && t.toLowerCase() !== was.toLowerCase();
 }
 
 export const setOwnerTask = (fn: OwnerTask) => { ownerTask = fn; };
@@ -550,6 +624,13 @@ export function startServer(cfg: Cfg, onOwnerTask: OwnerTask) {
       }
       if (url.pathname === "/api/feed") return json({ events: feed(url.searchParams.get("since") ?? undefined) });
       if (url.pathname === "/api/status") return json(status());
+      if (url.pathname === "/api/insights" && req.method === "GET") return json(insights());
+      if (url.pathname === "/api/insights/dismiss" && req.method === "POST") { // owner: "finished, no check needed"
+        const { ids } = (await req.json().catch(() => ({}))) as { ids?: unknown };
+        if (!Array.isArray(ids) || !ids.length) return json({ error: "ids required" }, 400);
+        const done = await locked(async () => { const d = dismissVerify(ids.map(String)); if (d.length) await _commitPush(`verified by owner ${d.join(" ")}`); return d; });
+        return json({ ok: true, ids: done });
+      }
       if (url.pathname === "/api/files/list" && req.method === "GET") {
         const files = listDataFiles(url.searchParams.get("prefix") ?? "");
         return files ? json({ files }) : json({ error: "prefix not readable" }, 403);
@@ -563,6 +644,10 @@ export function startServer(cfg: Cfg, onOwnerTask: OwnerTask) {
         const b = (await req.json().catch(() => ({}))) as { name?: unknown; value?: unknown };
         const r = await localSecretPut(loadConfig(), b.name, b.value);
         return "error" in r ? json(r, 400) : json(r);
+      }
+      if (url.pathname === "/api/secrets/reveal" && req.method === "POST") {
+        const r = await localSecretReveal(loadConfig(), ((await req.json().catch(() => ({}))) as { names?: unknown }).names);
+        return "error" in r ? json(r, 400) : Response.json(r, { headers: { "Cache-Control": "no-store" } });
       }
       if (url.pathname === "/api/settings" && req.method === "GET") return json(settingsView());
       if (url.pathname === "/api/settings" && req.method === "PUT") return json(await saveSettings((await req.json()) as Record<string, unknown>));
@@ -580,6 +665,12 @@ export function startServer(cfg: Cfg, onOwnerTask: OwnerTask) {
         if (!id || !/^T-[\w]*\d{4}$/.test(id)) return json({ error: "id required" }, 400);
         return json({ ok: true, result: await cancelTask(id, done === true) });
       }
+      if (url.pathname === "/api/tasks/rename" && req.method === "POST") {
+        const { id, title } = (await req.json().catch(() => ({}))) as { id?: unknown; title?: unknown };
+        const r = (await applyOp({ tool: "rename_task", id, title })) as { ok: boolean; data?: unknown; error?: string } | null;
+        const d = (r?.ok ? r.data : null) as { ok?: boolean; error?: string } | null;
+        return d && d.ok !== false ? json({ ...d, ok: true }) : json({ error: d?.error ?? r?.error ?? "not available" }, 400);
+      }
       if (url.pathname === "/api/channels" && req.method === "GET") return json(channelsView(taskStore()));
       if (url.pathname === "/api/channels/feed" && req.method === "GET") {
         const c = channelsView(taskStore()).channels.find((c) => c.slug === url.searchParams.get("slug"));
@@ -590,7 +681,14 @@ export function startServer(cfg: Cfg, onOwnerTask: OwnerTask) {
         const r = await locked(async () => { const r = updateChannel(String(slug ?? ""), patch); if (typeof r !== "string") await _commitPush(`channel ${slug}`); return r; });
         return typeof r === "string" ? json({ error: r }, 404) : json({ ok: true, channel: r });
       }
+      if (url.pathname === "/api/briefing/feedback" && req.method === "POST") {
+        const { agent, useful } = (await req.json().catch(() => ({}))) as { agent?: unknown; useful?: unknown };
+        if (typeof agent !== "string" || typeof useful !== "boolean") return json({ error: "agent and useful required" }, 400);
+        await locked(async () => { briefFeedback(agent, useful); await _commitPush(`briefing feedback ${agent}`); });
+        return json({ ok: true });
+      }
       if (url.pathname === "/api/fleet/update" && req.method === "POST") return json({ ok: true, result: await updateFleet() });
+      if (url.pathname === "/api/slack/check" && req.method === "POST") return json({ ok: true, check: await checkSlack(loadConfig()) });
       if (url.pathname === "/api/fleet/auth" && req.method === "POST") {
         const b = (await req.json().catch(() => ({}))) as { host?: unknown; cli?: unknown; mode?: unknown };
         const r = await setHostAuth(b.host, b.cli, b.mode);

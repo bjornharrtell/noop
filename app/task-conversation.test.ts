@@ -11,3 +11,10 @@ test("task request, intervening results and follow-ups share chronological order
   expect(taskConversation(task, events).map((e) => e.text)).toEqual(["Original request", "First result", "Follow-up", "Final result"]);
   expect(events).toHaveLength(2);
 });
+
+test("shows a request's attached images as media, not host paths", () => {
+  const request = "Images do not show\n\nAttached images from the owner (absolute paths on the primary host; open them to see; a .md is a long text the owner pasted, already included above):\n- /home/u/.noop/attachments/k/1796-a-image.png\n- /home/u/.noop/attachments/k/1797-b-image.png";
+  const [e] = taskConversation({ id: "T-1", title: "t", agent: "lead", request, created: "2026-12-04T00:00:00Z" } as TaskInfo, []);
+  expect(e.text).toBe("Images do not show");
+  expect(e.attachments).toEqual(["/media/1796-a-image.png", "/media/1797-b-image.png"]);
+});

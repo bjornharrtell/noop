@@ -226,3 +226,34 @@ test("a replaced Worker (older copy, lower revs) is re-learned and our newer fil
   expect(await read("fleet/hosts/a.json")).toBe("{\"seen\":6}\n");
   sync.setTransport(t);
 });
+
+test("a task commit leaves heartbeats and journals that are not due local; when due only their latest state goes up", async () => {
+  const saved = { ...sync.syncTiming };
+  let clock = Date.now() + 1e9; // later than any push stamped by the tests above
+  Object.assign(sync.syncTiming, { now: () => clock, lazyPushMs: 300_000 });
+  try {
+    as("a");
+    expect(await sync.pull()).toBe(true);
+    put("a", "fleet/hosts/lazy.json", '{"n":0}');
+    expect(await sync.commitPush("a: first beat")).toBe(true);
+    clock += 60_000;
+    put("a", "fleet/hosts/lazy.json", '{"n":1}');
+    put("a", "journal/2026-12-07.md", "- a ▶ T-0700\n");
+    put("a", "tasks/inbox/T-0700.md", "---\nid: T-0700\n---\nmixed\n");
+    expect(await sync.commitPush("a: task")).toBe(true);
+    as("b");
+    expect(await sync.pull()).toBe(true);
+    expect(get("b", "tasks/inbox/T-0700.md")).toContain("mixed"); // the task change is not delayed
+    expect(get("b", "fleet/hosts/lazy.json")).toBe('{"n":0}'); // the heartbeat did not ride along
+    expect(existsSync(join(hosts.b, "journal/2026-12-07.md"))).toBe(false);
+    clock += 300_000;
+    as("a");
+    put("a", "fleet/hosts/lazy.json", '{"n":2}');
+    expect(await sync.commitPush("a: tick")).toBe(true);
+    as("b");
+    expect(await sync.pull()).toBe(true);
+    expect(get("b", "fleet/hosts/lazy.json")).toBe('{"n":2}'); // only the latest state, n:1 was never written
+    expect(get("b", "journal/2026-12-07.md")).toContain("T-0700");
+    expect(await sync.commitPush("b: nothing")).toBe(true);
+  } finally { Object.assign(sync.syncTiming, saved); }
+});
