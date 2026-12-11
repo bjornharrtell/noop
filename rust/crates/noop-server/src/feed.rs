@@ -20,6 +20,8 @@ use crate::db::{append, kv_get, kv_set};
 /// A host counts as online this long after it was last heard from.
 const STALE_MS: i64 = 3 * 60_000;
 const MAX_ATTACHMENTS: usize = 10;
+/// An "update all machines" request is handed out this long.
+const UPDATE_OPEN_MS: i64 = 30 * 60_000;
 
 /// The tool views' window on the files table (the Worker's `listDir` / `readFile`).
 pub struct DbStore<'a>(pub &'a Connection);
@@ -75,6 +77,9 @@ pub fn status_view(app: &App, c: &Connection) -> Value {
         _ => Map::new(),
     };
     s.insert("hub".into(), json!({ "online": host_online(app, c), "seen": kv_get(c, "host_seen") }));
+    if let Some(at) = kv_get(c, "update_request").and_then(|r| r.get("at").cloned()) {
+        s.insert("update".into(), json!({ "at": at }));
+    }
     let hosts = hosts_view(app, c);
     if !hosts.is_empty() {
         s.insert("hosts".into(), Value::Array(hosts));
@@ -110,9 +115,13 @@ pub fn hosts_view(app: &App, c: &Connection) -> Vec<Value> {
     let now = app.now();
     all.into_iter()
         .map(|(_, mut v)| {
-            let online = v.get("seen").and_then(Value::as_i64).is_some_and(|s| now - s < STALE_MS);
+            let seen = v.get("seen").and_then(Value::as_i64);
             if let Some(o) = v.as_object_mut() {
-                o.insert("online".into(), json!(online));
+                o.insert("online".into(), json!(seen.is_some_and(|s| now - s < STALE_MS)));
+                // the app reads a date string
+                if let Some(s) = seen {
+                    o.insert("seen".into(), json!(app.iso(s)));
+                }
             }
             v
         })
@@ -304,7 +313,10 @@ pub fn routes(app: &Arc<App>, c: &Connection, req: &Req, w: &Who) -> rusqlite::R
             if machine {
                 return Ok(Some(err("forbidden", 403)));
             }
+            // every machine gets it in the answer to its next report, and says how far it got
+            kv_set(c, "update_request", &json!({ "at": app.iso(app.now()), "ms": app.now() }))?;
             to_inbox(app, c, json!({ "type": "update" }))?;
+            crate::stream::push_status(app, c);
             ok(json!({ "ok": true }))
         }
         (Method::GET, "/api/tasks") => {
@@ -406,6 +418,12 @@ pub fn routes(app: &Arc<App>, c: &Connection, req: &Req, w: &Who) -> rusqlite::R
             }
             ok(json!({ "ok": true, "ids": ids }))
         }
+        (Method::GET | Method::PUT, "/api/allow-ips") => {
+            if machine {
+                return Ok(Some(err("forbidden", 403)));
+            }
+            crate::ops::allow_ips_route(app, c, req)?
+        }
         (Method::GET, "/api/channels") => ok(tools::channels_view(&DbStore(c), app.now(), 100)),
         (Method::GET, "/api/channels/feed") => {
             let view = tools::channels_view(&DbStore(c), app.now(), 100);
@@ -470,7 +488,15 @@ pub fn routes(app: &Arc<App>, c: &Connection, req: &Req, w: &Who) -> rusqlite::R
                 crate::stream::push_status(app, c);
             }
             // watchers: owner clients connected right now. With none, the primary skips live-activity-only refreshes.
-            ok(json!({ "ok": true, "watchers": app.owner_sockets(), "level": "ok" }))
+            let ip = req.ip(&app.cfg);
+            if machine && !ip.is_empty() {
+                app.machine_ips.lock().unwrap_or_else(|e| e.into_inner()).insert(ip, app.now());
+            }
+            let mut answer = json!({ "ok": true, "watchers": app.owner_sockets(), "level": "ok" });
+            if let Some(r) = kv_get(c, "update_request").filter(|r| r["ms"].as_i64().is_some_and(|ms| app.now() - ms < UPDATE_OPEN_MS)) {
+                answer["update"] = r["at"].clone();
+            }
+            ok(answer)
         }
         _ => return Ok(None),
     };

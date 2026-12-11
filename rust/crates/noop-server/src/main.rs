@@ -101,6 +101,17 @@ async fn main() {
             }
             return;
         }
+        Some("allow-ips") => {
+            // the way back in if a list saved in the app shuts the owner out
+            if args.get(2).map(String::as_str) != Some("reset") {
+                fail("usage: noop-server allow-ips reset   (drops the list saved in the app; HUB_ALLOW_IPS applies again)");
+            }
+            if let Err(e) = open_db(&db).execute("DELETE FROM kv WHERE k = ?", [noop_server::ops::ALLOW_KEY]) {
+                fail(e);
+            }
+            println!("the list saved in the app is removed");
+            return;
+        }
         Some("backup") => {
             // a consistent copy while the server runs (WAL readers never block the writer)
             let Some(out) = args.get(2) else { fail("usage: noop-server backup <file>") };

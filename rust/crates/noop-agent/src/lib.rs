@@ -34,6 +34,9 @@ pub mod seed;
 pub mod resources;
 pub mod followup;
 pub mod insights;
+pub mod machine;
+pub mod attachments;
+pub mod remote_update;
 pub mod cancel;
 pub mod security;
 pub mod proposals;
@@ -90,6 +93,16 @@ impl Ctx {
         let text = r.text().await.map_err(|e| e.to_string())?;
         let json = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
         Ok((code, json))
+    }
+
+    /// The bytes of a GET (an attachment).
+    pub async fn bytes(&self, path: &str) -> Result<Vec<u8>, String> {
+        let client = reqwest::Client::builder().timeout(Duration::from_secs(60)).build().map_err(|e| e.to_string())?;
+        let r = client.get(format!("{}{path}", self.url)).bearer_auth(&self.token).send().await.map_err(|e| format!("GET {path}: {e}"))?;
+        if !r.status().is_success() {
+            return Err(format!("GET {path}: server answered {}", r.status().as_u16()));
+        }
+        r.bytes().await.map(|b| b.to_vec()).map_err(|e| format!("GET {path}: {e}"))
     }
 }
 

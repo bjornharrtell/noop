@@ -261,6 +261,16 @@ Insights (b855bb8, fa1d88e) was ported in 0.1.35.
 Not ported: capability tags, merging or pushing in listed repos, PR status in chat, showing a saved secret,
 Slack, and the AI-account features. The merged web app has controls for some of these that this server does not answer.
 
+## Added in 0.1.36
+
+- Files attached to a chat message are downloaded to `~/.noop/attachments/` and listed in the task.
+- Machines report their capabilities and running tasks; a task's `requires:` is honoured.
+- Replies and task results go to the channel the request was made in.
+- "Update all machines" works. It needs the root unit that `sudo noop install-service` sets up (`noop-update.path`),
+  which only runs `noop self-update` and restarts the agent.
+- The IP allow-list can be edited in the app. A saved list replaces `HUB_ALLOW_IPS`; if it locks you out, run
+  `sudo -u noop noop-server allow-ips reset` on the server.
+
 ## Moving from Cloudflare
 
 Stop nothing yet; the Worker keeps serving while you copy.

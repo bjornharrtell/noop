@@ -21,15 +21,121 @@ use serde_json::{json, Map, Value};
 
 use crate::app::{err, ok, App, Req};
 use crate::auth::Who;
+use crate::db::{kv_get, kv_set};
+use noop_core::ipallow::{ip_allowed, parse_allow_list, Net};
 
 // ---------------------------------------------------------------- allow-list
+
+/// The list saved from the app; an empty string means the owner turned it off.
+pub const ALLOW_KEY: &str = "allow_ips";
+const MAX_ALLOW_ENTRIES: usize = 200;
+
+/// The list in force: the one saved in the app, else HUB_ALLOW_IPS. None: every address may connect.
+pub fn allow_nets(app: &App, c: &Connection) -> Option<Vec<Net>> {
+    match kv_get(c, ALLOW_KEY) {
+        Some(Value::String(saved)) => (!saved.is_empty()).then(|| parse_allow_list(&saved).0),
+        _ => app.cfg.allow_ips.clone(),
+    }
+}
+
+fn entries_of(raw: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for e in raw.split(|c: char| c.is_whitespace() || c == ',').filter(|e| !e.is_empty()) {
+        if !out.iter().any(|x| x == e) {
+            out.push(e.to_string());
+        }
+    }
+    out
+}
+
+/// Addresses machines reported from in the last day.
+fn recent_machines(app: &App) -> Vec<String> {
+    let since = app.now() - 86_400_000;
+    let mut seen = app.machine_ips.lock().unwrap_or_else(|e| e.into_inner());
+    seen.retain(|_, at| *at >= since);
+    let mut out: Vec<String> = seen.keys().cloned().collect();
+    out.sort();
+    out
+}
+
+fn allow_view(app: &App, c: &Connection, ip: &str) -> Value {
+    let live = match kv_get(c, ALLOW_KEY) {
+        Some(Value::String(saved)) => saved,
+        _ => app.cfg.allow_ips_raw.clone().unwrap_or_default(),
+    };
+    let entries = entries_of(&live);
+    let covers = |list: &str| ip_allowed(ip, &parse_allow_list(list).0);
+    json!({
+        "entries": entries.iter().map(|e| json!({ "value": e, "mine": covers(e) })).collect::<Vec<_>>(),
+        "on": !entries.is_empty(),
+        "ip": ip,
+        "allowed": entries.is_empty() || covers(&live),
+        "machines": recent_machines(app),
+        // saved lists apply at once
+        "pending": null,
+    })
+}
+
+/// GET and PUT /api/allow-ips (owner). An edit that would shut out the device making it is refused; one that would
+/// shut out a machine needs `force`. Port of `checkAllowEdit` in cloud/src/ipallow.ts. If it ever locks the owner out:
+/// `noop-server allow-ips reset` on the server.
+pub fn allow_ips_route(app: &App, c: &Connection, req: &Req) -> rusqlite::Result<Response> {
+    let ip = req.ip(&app.cfg);
+    if req.method == Method::GET {
+        return Ok(ok(allow_view(app, c, &ip)));
+    }
+    let b = req.json().unwrap_or(Value::Null);
+    let Some(sent) = b.get("entries").and_then(Value::as_array).filter(|a| a.iter().all(Value::is_string)) else {
+        return Ok(err("entries required", 400));
+    };
+    let value = entries_of(&sent.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(",")).join(",");
+    if !value.is_empty() {
+        let refuse = |message: String, code: &str, ips: Vec<String>, status: u16| {
+            let mut r = ok(json!({ "error": message, "code": code, "ips": ips }));
+            *r.status_mut() = axum::http::StatusCode::from_u16(status).expect("valid status");
+            Ok(r)
+        };
+        if entries_of(&value).len() > MAX_ALLOW_ENTRIES {
+            return refuse(app.l("Too many entries (200 at most)", "条目太多（最多 200 项）"), "too_many", vec![], 400);
+        }
+        let (nets, bad) = parse_allow_list(&value);
+        if !bad.is_empty() {
+            let list = bad.join(" ");
+            return refuse(app.l(&format!("Not an IP address or range: {list}"), &format!("不是有效的 IP 或网段：{list}")), "bad", bad, 400);
+        }
+        // without the proxy's header every visitor looks like the proxy, and a list would allow all of them or none
+        if app.cfg.client_ip_header.is_none() && (ip.starts_with("127.") || ip == "::1") {
+            let message = app.l("The server cannot see your address: set NOOP_CLIENT_IP_HEADER on the server first", "服务器看不到你的地址：请先设置 NOOP_CLIENT_IP_HEADER");
+            return refuse(message, "self", vec![ip.clone()], 400);
+        }
+        if !ip_allowed(&ip, &nets) {
+            let shown = if ip.is_empty() { "unknown" } else { &ip };
+            let message = app.l(
+                &format!("This device's IP {shown} would no longer be allowed: you would lock yourself out. Keep an entry that covers it."),
+                &format!("这台设备的 IP {shown} 将不在名单里，保存后你会被挡在外面。请保留覆盖它的一项。"),
+            );
+            return refuse(message, "self", vec![ip.clone()], 400);
+        }
+        let out: Vec<String> = recent_machines(app).into_iter().filter(|m| !ip_allowed(m, &nets)).collect();
+        if !out.is_empty() && b.get("force") != Some(&Value::Bool(true)) {
+            let list = out.join(", ");
+            let message = app.l(
+                &format!("Machines connected from {list} recently; they could no longer reach Noop."),
+                &format!("最近有机器从 {list} 连接，保存后它们会连不上 Noop。"),
+            );
+            return refuse(message, "machines", out, 409);
+        }
+    }
+    kv_set(c, ALLOW_KEY, &json!(value))?;
+    Ok(ok(allow_view(app, c, &ip)))
+}
 
 /// 403 for a source IP not on HUB_ALLOW_IPS. The visitor sees its own public IP (nothing else), so the owner can add a
 /// phone's network from the phone itself: JSON for the app, a small page for a browser.
 pub fn ip_gate(app: &App, req: &Req) -> Option<Response> {
-    let nets = app.cfg.allow_ips.as_ref()?;
+    let nets = allow_nets(app, &app.db())?;
     let ip = req.ip(&app.cfg);
-    if noop_core::ipallow::ip_allowed(&ip, nets) {
+    if noop_core::ipallow::ip_allowed(&ip, &nets) {
         return None;
     }
     let shown = if ip.is_empty() { app.l("unknown", "未知") } else { ip.clone() };

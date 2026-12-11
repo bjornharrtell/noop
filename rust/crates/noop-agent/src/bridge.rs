@@ -111,19 +111,32 @@ pub async fn step(ctx: &Ctx, host: &str, agent: &dyn Agent, wait_secs: u64) -> R
             .and_then(|t| t.as_str())
             .unwrap_or("")
             .to_string();
-        if text.trim().is_empty() {
+        let event = item.get("event");
+        let files: Vec<&str> = event.and_then(|e| e.get("attachments")).and_then(|a| a.as_array()).into_iter().flatten().filter_map(|v| v.as_str()).collect();
+        if text.trim().is_empty() && files.is_empty() {
             continue;
         }
+        // what the owner wrote in a channel is answered there
+        let channel = event.and_then(|e| e.get("channel")).and_then(|c| c.as_str()).filter(|c| !c.is_empty());
+        let said_only = text;
+        let text = crate::attachments::with_attachments(ctx, &said_only, &files).await;
         // an answer to a decision card or a proposals batch: by its ref (a card's buttons) or a leading id (`D-0001 A`)
         let event_ref = item.get("event").and_then(|e| e.get("ref")).and_then(|r| r.as_str()).unwrap_or("");
-        if let Some((card, answer)) = card_answer(event_ref, &text) {
+        if let Some((card, answer)) = card_answer(event_ref, &said_only) {
             crate::pull(ctx).await?;
+            let held: Vec<String> = crate::decisions::open(ctx).iter().filter(|c| c.id == card).flat_map(|c| crate::decisions::card_tasks(&c.meta)).collect();
             let applied = if card.starts_with('P') {
                 crate::proposals::resolve(ctx, &card, &answer, "owner")?
             } else {
                 crate::decisions::answer(ctx, &card, &answer, "owner", "")?
             };
             if applied {
+                // files sent with the answer go to the tasks it resumes
+                if !files.is_empty() {
+                    for task in &held {
+                        crate::followup::add(ctx, task, &text)?;
+                    }
+                }
                 journal(ctx, host, &format!("💬 {card} answered by the owner: {}", first_line(&answer)));
                 crate::commit(ctx, &format!("[{host}] answer {card}")).await?;
                 out.answered += 1;
@@ -134,7 +147,7 @@ pub async fn step(ctx: &Ctx, host: &str, agent: &dyn Agent, wait_secs: u64) -> R
         // written on a task's page or in reply to it: it belongs to that task, as the owner chose; no guess needed
         let on_task = item.get("event").and_then(|e| e.get("ref")).and_then(|r| r.as_str()).filter(|r| r.starts_with("T-"));
         if let Some(id) = on_task {
-            if follow_up(ctx, host, id, &text, None).await? {
+            if follow_up(ctx, host, id, &text, None, channel).await? {
                 out.answered += 1;
                 continue;
             }
@@ -172,7 +185,7 @@ or {{\"action\":\"reply\",\"text\":\"<the answer, two or three sentences>\"}}.",
                     .map(str::to_string);
                 if action == "amend" {
                     let id = json.as_ref().and_then(|j| j.get("id")).and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-                    if follow_up(ctx, host, &id, &text, text_to_owner.as_deref()).await? {
+                    if follow_up(ctx, host, &id, &text, text_to_owner.as_deref(), channel).await? {
                         out.answered += 1;
                         continue;
                     }
@@ -183,7 +196,7 @@ or {{\"action\":\"reply\",\"text\":\"<the answer, two or three sentences>\"}}.",
                     let title = if title.is_empty() && action == "amend" { first_line(&text) } else { title };
                     // the same work as an open task goes into that task instead of becoming a second one
                     if let Some((dup, _)) = (!title.is_empty()).then(|| crate::followup::similar_open(ctx, &title)).flatten() {
-                        if follow_up(ctx, host, &dup, &text, None).await? {
+                        if follow_up(ctx, host, &dup, &text, None, channel).await? {
                             out.answered += 1;
                             continue;
                         }
@@ -191,10 +204,15 @@ or {{\"action\":\"reply\",\"text\":\"<the answer, two or three sentences>\"}}.",
                     if !title.is_empty() {
                         let details = json.as_ref().and_then(|j| j.get("details")).and_then(|v| v.as_str()).unwrap_or("").to_string();
                         let priority = json.as_ref().and_then(|j| j.get("priority")).and_then(|v| v.as_str()).unwrap_or("normal");
+                        // the run needs the files too, not only the model's summary of the message
+                        let details = if files.is_empty() { details } else { format!("{details}\n\n{text}") };
                         let id = crate::work::queue_task(ctx, &title, &details, priority, "lead", "owner")?;
+                        if let Some(channel) = channel {
+                            crate::work::set_channel(ctx, &id, channel)?;
+                        }
                         crate::commit(ctx, &format!("task {id} from the owner")).await?;
                         let line = text_to_owner.unwrap_or_else(|| format!("On it: {id} {title}"));
-                        reply(ctx, host, &line).await?;
+                        reply(ctx, host, &line, channel).await?;
                         journal(ctx, host, &format!("task {id} from the owner: {title}"));
                         out.answered += 1;
                         continue;
@@ -203,7 +221,7 @@ or {{\"action\":\"reply\",\"text\":\"<the answer, two or three sentences>\"}}.",
                 // a plain answer, or a task without a title: say what the agent said, as before
                 match text_to_owner.or_else(|| Some(answer.trim().to_string())).filter(|t| !t.is_empty()) {
                     Some(t) => {
-                        reply(ctx, host, &t).await?;
+                        reply(ctx, host, &t, channel).await?;
                         out.answered += 1;
                     }
                     None => journal(ctx, host, "a reply came back empty; nothing was posted"),
@@ -237,7 +255,7 @@ pub fn card_answer(event_ref: &str, text: &str) -> Option<(String, String)> {
 }
 
 /// Add the owner's message to task `id` and tell them where it went. False when there is no such task.
-async fn follow_up(ctx: &Ctx, host: &str, id: &str, text: &str, said: Option<&str>) -> Result<bool, String> {
+async fn follow_up(ctx: &Ctx, host: &str, id: &str, text: &str, said: Option<&str>, channel: Option<&str>) -> Result<bool, String> {
     crate::pull(ctx).await?;
     let Some((what, title)) = crate::followup::add(ctx, id, text)? else { return Ok(false) };
     let (log, line) = match &what {
@@ -247,19 +265,22 @@ async fn follow_up(ctx: &Ctx, host: &str, id: &str, text: &str, said: Option<&st
     };
     journal(ctx, host, &format!("💬 {log}: {}", first_line(text)));
     crate::commit(ctx, &format!("[{host}] chat follow-up {id}")).await?;
-    reply(ctx, host, said.filter(|s| !s.trim().is_empty()).unwrap_or(&line)).await?;
+    reply(ctx, host, said.filter(|s| !s.trim().is_empty()).unwrap_or(&line), channel).await?;
     Ok(true)
 }
 
 /// Post a chat message from this machine, the way the app shows an answer.
-async fn reply(ctx: &Ctx, host: &str, text: &str) -> Result<(), String> {
+async fn reply(ctx: &Ctx, host: &str, text: &str, channel: Option<&str>) -> Result<(), String> {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "id": format!("{host}-{nanos}"),
         "from": host,
         "kind": "notice",
         "text": text,
     });
+    if let Some(c) = channel {
+        body["channel"] = c.into();
+    }
     let (code, _) = ctx.call("POST", "/api/events", Some(body)).await?;
     if code == 200 {
         Ok(())

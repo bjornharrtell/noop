@@ -143,7 +143,13 @@ async fn main() {
             let c = ctx(&home);
             let agent = noop_agent::copilot::Copilot { model: Some(noop_agent::read_model(&home)), timeout: std::time::Duration::from_secs(1800) };
             let once = args.iter().any(|a| a == "--once");
-            work_forever(&c, &agent, &hostname(), once).await;
+            let host = hostname();
+            if once {
+                let _ = noop_agent::heartbeat::push(&c, &host, noop_agent::heartbeat::busy_count(&c, &host)).await;
+                work_forever(&c, &agent, &host, once).await;
+            } else {
+                tokio::join!(work_forever(&c, &agent, &host, once), report_forever(&c, &host));
+            }
         }
         #[cfg(not(feature = "copilot"))]
         Some("work") => fail("this build has no agent runner (built with --no-default-features)"),
@@ -166,8 +172,9 @@ async fn main() {
             let host = hostname();
             let (a, w) = (c.clone(), c);
             let (ha, hw) = (host.clone(), host);
+            let (r, hr) = (a.clone(), ha.clone());
             println!("noop serve: answering the owner and taking work as {ha}");
-            tokio::join!(watch_forever(&w, &answering, &hw, false), work_forever(&a, &working, &ha, false));
+            tokio::join!(watch_forever(&w, &answering, &hw, false), work_forever(&a, &working, &ha, false), report_forever(&r, &hr));
         }
         #[cfg(not(feature = "copilot"))]
         Some("serve") => fail("this build has no agent runner (built with --no-default-features)"),
@@ -319,10 +326,31 @@ async fn watch_forever(c: &noop_agent::Ctx, agent: &dyn noop_agent::work::Agent,
     }
 }
 
+/// Report this machine once a minute (the server calls it offline after three), also while a task runs, and act on
+/// an "update all machines" request that comes back.
+#[cfg(feature = "copilot")]
+async fn report_forever(c: &noop_agent::Ctx, host: &str) {
+    loop {
+        let busy = noop_agent::heartbeat::busy_count(c, host);
+        match noop_agent::heartbeat::push(c, host, busy).await {
+            Ok(Some(request)) => {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+                let next = noop_agent::remote_update::handle(c, &request, busy, env!("CARGO_PKG_VERSION"), now, noop_agent::update::latest_version()).await;
+                if next == noop_agent::remote_update::Next::Restart {
+                    println!("updated; restarting");
+                    std::process::exit(0);
+                }
+            }
+            Ok(None) => {}
+            Err(e) => eprintln!("heartbeat: {e}"),
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+    }
+}
+
 /// Housekeeping, then one task at a time, forever (or until the queue is empty with `once`).
 #[cfg(feature = "copilot")]
 async fn work_forever(c: &noop_agent::Ctx, agent: &dyn noop_agent::work::Agent, host: &str, once: bool) {
-    let mut last_beat = 0i64;
     let mut last_supervise = 0i64;
     let mut last_held: Option<String> = None;
     loop {
@@ -333,14 +361,6 @@ async fn work_forever(c: &noop_agent::Ctx, agent: &dyn noop_agent::work::Agent, 
         // torn-write protection: restore zero-filled memory files, report other damaged ones once, snapshot daily.
         // Local only, no request.
         noop_agent::integrity::guard(c, host, &noop_agent::work::today());
-        // the app lists a machine only while it keeps reporting; once a minute is enough (the server calls it offline
-        // after three) and costs one request a minute
-        if now - last_beat > 60_000 {
-            match noop_agent::heartbeat::push(c, host, noop_agent::heartbeat::busy_count(c, host)).await {
-                Ok(()) => last_beat = now,
-                Err(e) => eprintln!("heartbeat: {e}"),
-            }
-        }
         match noop_agent::routines::queue(c, host, now).await {
             Ok(n) if n > 0 => {
                 let _ = noop_agent::commit(c, "routines").await;
@@ -441,6 +461,9 @@ fn uninstall_service() -> Result<String, String> {
     }
     let run = |args: &[&str]| std::process::Command::new("systemctl").args(args).status();
     run(&["disable", "--now", "noop-agent"]).ok();
+    run(&["disable", "--now", "noop-update.path"]).ok();
+    std::fs::remove_file(noop_agent::remote_update::HELPER_UNIT).ok();
+    std::fs::remove_file("/etc/systemd/system/noop-update.service").ok();
     std::fs::remove_file(&unit).map_err(|e| format!("remove unit: {e}"))?;
     run(&["daemon-reload"]).ok();
     Ok("stopped and removed noop-agent.service (the mirror in ~/.noop/data is untouched)".into())
@@ -480,6 +503,20 @@ fn install_service(home: &Path, start: bool) -> Result<String, String> {
         enable.push("--now");
     }
     run(&enable).map_err(|e| format!("systemctl enable: {e}"))?;
+    // "Update all machines" in the app: the service may not replace the root-owned binary, so a root unit does it when
+    // the request file changes. It takes no input from that file and only installs the newest checked release.
+    let update_service = format!(
+        "[Unit]\nDescription=Update Noop when the app asks\n\n[Service]\nType=oneshot\nEnvironment=NOOP_HOME=/var/lib/noop-update\nExecStart={exe} self-update\nExecStartPost=/bin/systemctl try-restart noop-agent\n",
+        exe = exe.display(),
+    );
+    let update_path = format!(
+        "[Unit]\nDescription=Watch for Noop update requests\n\n[Path]\nPathChanged={}\n\n[Install]\nWantedBy=multi-user.target\n",
+        noop_home.join(noop_agent::remote_update::REQUEST_FILE).display(),
+    );
+    std::fs::write("/etc/systemd/system/noop-update.service", update_service).map_err(|e| format!("systemd unit: {e}"))?;
+    std::fs::write(noop_agent::remote_update::HELPER_UNIT, update_path).map_err(|e| format!("systemd unit: {e}"))?;
+    run(&["daemon-reload"]).map_err(|e| format!("systemctl: {e}"))?;
+    run(&["enable", "--now", "noop-update.path"]).map_err(|e| format!("systemctl enable: {e}"))?;
     Ok(format!(
         "installed /etc/systemd/system/noop-agent.service as {user}{}\n  check: systemctl status noop-agent    logs: journalctl -u noop-agent -f",
         if start { " (started)" } else { " (enabled; start it with: sudo systemctl start noop-agent)" }

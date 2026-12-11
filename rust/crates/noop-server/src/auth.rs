@@ -299,7 +299,7 @@ pub fn host_routes(app: &Arc<App>, c: &Connection, req: &Req, w: &Who) -> rusqli
         if p == "/api/host/2fa" && m == Method::GET {
             let t = totp_state(c);
             // also what `noop security` can't see from config.toml: the live allow-list
-            let allow = app.cfg.allow_ips.as_ref().map(Vec::len);
+            let allow = crate::ops::allow_nets(app, c).map(|n| n.len());
             return Ok(Some(ok(json!({ "bound": t.is_some(), "since": t.and_then(|t| t.get("bound").cloned()), "allow_ips": allow }))));
         }
         if p == "/api/host/2fa/setup" && m == Method::POST {

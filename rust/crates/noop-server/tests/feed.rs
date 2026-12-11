@@ -188,3 +188,35 @@ async fn web_client_is_served() {
     let _ = headers;
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn an_update_request_reaches_every_machine() {
+    let t = T::new();
+    let (session, _) = t.sign_in().await;
+    let report = json!({ "status": { "hosts": [{ "host": "a" }] } });
+    let (_, r) = t.machine("PUT", "/api/host/state", Some(report.clone())).await;
+    assert!(r["update"].is_null());
+    t.call("POST", "/api/fleet/update", Some(&session), None).await;
+    let (_, r) = t.machine("PUT", "/api/host/state", Some(report)).await;
+    let at = r["update"].as_str().expect("handed to the machine").to_string();
+    let (_, st) = t.call("GET", "/api/status", Some(&session), None).await;
+    assert_eq!(st["update"]["at"], json!(at));
+    assert!(st["hosts"][0]["seen"].as_str().is_some_and(|s| s.contains('T')), "a date the app can read: {st}");
+}
+
+#[tokio::test]
+async fn the_allow_list_is_edited_without_locking_the_owner_out() {
+    let t = T::new();
+    let (session, _) = t.sign_in().await;
+    let (s, r) = t.call("GET", "/api/allow-ips", Some(&session), None).await;
+    assert_eq!((s, r["on"].as_bool()), (200, Some(false)), "{r}");
+    let (s, r) = t.call("PUT", "/api/allow-ips", Some(&session), Some(json!({ "entries": ["bogus"] }))).await;
+    assert_eq!((s, r["code"].as_str()), (400, Some("bad")));
+    // an address that is not the caller's
+    let (s, r) = t.call("PUT", "/api/allow-ips", Some(&session), Some(json!({ "entries": ["203.0.113.9"] }))).await;
+    assert_eq!((s, r["code"].as_str()), (400, Some("self")), "{r}");
+    let (_, r) = t.call("GET", "/api/allow-ips", Some(&session), None).await;
+    assert_eq!(r["on"], false, "a refused list is not saved");
+    let (s, _) = t.machine("PUT", "/api/allow-ips", Some(json!({ "entries": [] }))).await;
+    assert_eq!(s, 403, "owner-only");
+}

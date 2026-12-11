@@ -5,7 +5,8 @@
 //! every few seconds is useless. A later slice lets one owner decision unlock a single class for one run; until then a
 //! block is final.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use serde_json::Value;
 
@@ -79,6 +80,16 @@ pub fn blocked_shell(cmd: &str) -> Option<&'static str> {
     None
 }
 
+/// Directories outside the working directory that a run may use: the owner's downloaded attachments.
+static ALLOWED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+pub fn allow_dir(dir: &Path) {
+    let mut allowed = ALLOWED.lock().unwrap_or_else(|e| e.into_inner());
+    if !allowed.iter().any(|d| d == dir) {
+        allowed.push(dir.to_path_buf());
+    }
+}
+
 /// Why writing (or reading) this path is refused, if it is: it must stay inside the working directory and away from
 /// credential files.
 pub fn blocked_path(path: &str, cwd: &Path) -> Option<&'static str> {
@@ -99,7 +110,8 @@ pub fn blocked_path(path: &str, cwd: &Path) -> Option<&'static str> {
         }
     };
     let root = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
-    if normalized.starts_with(&root) {
+    let allowed = ALLOWED.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|d| d.canonicalize().is_ok_and(|d| normalized.starts_with(d)));
+    if normalized.starts_with(&root) || allowed {
         None
     } else {
         Some("writes stay inside the working directory")
@@ -201,6 +213,20 @@ mod tests {
         assert!(blocked_path("/etc/passwd", &dir).is_some());
         assert!(blocked_path(".env", &dir).is_some());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_allowed_directory_is_readable() {
+        let base = std::env::temp_dir().join(format!("noop-gates3-{}", std::process::id()));
+        let (work, files) = (base.join("work"), base.join("attachments"));
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&files).unwrap();
+        let file = files.join("a.png");
+        assert!(blocked_path(file.to_str().unwrap(), &work).is_some());
+        allow_dir(&files);
+        assert!(blocked_path(file.to_str().unwrap(), &work).is_none());
+        assert!(blocked_path(base.join("other").to_str().unwrap(), &work).is_some());
+        std::fs::remove_dir_all(&base).ok();
     }
 
     #[test]

@@ -396,3 +396,21 @@ async fn a_rename_during_a_run_is_kept() {
     assert_eq!(t.meta.get("title").map(String::as_str), Some("better name"));
     std::fs::remove_dir_all(h).ok();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_task_needing_what_this_machine_lacks_is_left_alone() {
+    let base = server().await;
+    let h = home("requires");
+    let a = Ctx::new(&base, "k", &h);
+    task(&a, "T-0001", "mac only", "high");
+    let p = a.mirror().join("tasks/inbox/T-0001.md");
+    let d = work::read_doc(&p).unwrap();
+    let mut meta = d.meta.clone();
+    meta.insert("requires".into(), "os:plan9".into());
+    work::write_doc(&p, &meta, &d.body).unwrap();
+    noop_agent::commit(&a, "plan").await.unwrap();
+
+    assert!(work::work_once(&a, "host-a", &Fake).await.unwrap().is_none());
+    assert!(p.is_file());
+    std::fs::remove_dir_all(h).ok();
+}

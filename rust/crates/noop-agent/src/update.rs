@@ -84,16 +84,13 @@ pub enum Outcome {
     Updated { from: String, to: String },
 }
 
-/// Download the newest release and replace this binary, unless `current` is already it.
-pub async fn run(home: &Path, current: &str, force: bool) -> Result<Outcome, String> {
+fn client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder().user_agent("noop").timeout(std::time::Duration::from_secs(120)).build().map_err(|e| e.to_string())
+}
+
+async fn latest_release(http: &reqwest::Client) -> Result<serde_json::Value, String> {
     let repo = std::env::var("NOOP_REPO").unwrap_or_else(|_| REPO.to_string());
-    let http = reqwest::Client::builder()
-        .user_agent("noop")
-        .timeout(std::time::Duration::from_secs(120))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let rel: serde_json::Value = http
-        .get(format!("https://api.github.com/repos/{repo}/releases/latest"))
+    http.get(format!("https://api.github.com/repos/{repo}/releases/latest"))
         .send()
         .await
         .map_err(|e| format!("release info: {e}"))?
@@ -101,7 +98,19 @@ pub async fn run(home: &Path, current: &str, force: bool) -> Result<Outcome, Str
         .map_err(|e| format!("release info: {e}"))?
         .json()
         .await
-        .map_err(|e| format!("release info: {e}"))?;
+        .map_err(|e| format!("release info: {e}"))
+}
+
+/// The version of the newest release.
+pub async fn latest_version() -> Result<String, String> {
+    let rel = latest_release(&client()?).await?;
+    Ok(version_of(rel.get("tag_name").and_then(|t| t.as_str()).unwrap_or("")).to_string())
+}
+
+/// Download the newest release and replace this binary, unless `current` is already it.
+pub async fn run(home: &Path, current: &str, force: bool) -> Result<Outcome, String> {
+    let http = client()?;
+    let rel = latest_release(&http).await?;
     let tag = rel.get("tag_name").and_then(|t| t.as_str()).unwrap_or("").to_string();
     let version = version_of(&tag).to_string();
     if !force && !newer(&version, current) {

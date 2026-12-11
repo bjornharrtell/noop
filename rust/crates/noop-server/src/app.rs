@@ -32,14 +32,17 @@ pub struct Config {
     pub vapid_private: Option<String>,
     /// HUB_ALLOW_IPS: source-IP allow-list (IPs / CIDRs). Some → everyone else gets 403.
     pub allow_ips: Option<Vec<noop_core::ipallow::Net>>,
+    /// HUB_ALLOW_IPS as written, for the app's editor. A list saved in the app takes its place.
+    pub allow_ips_raw: Option<String>,
 }
 
 impl Config {
     pub fn from_env() -> Result<Config, String> {
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
         let hub_token = var("HUB_TOKEN").ok_or("HUB_TOKEN is not set")?;
-        let allow_ips = var("HUB_ALLOW_IPS").map(|raw| {
-            let (nets, bad) = noop_core::ipallow::parse_allow_list(&raw);
+        let allow_ips_raw = var("HUB_ALLOW_IPS");
+        let allow_ips = allow_ips_raw.as_ref().map(|raw| {
+            let (nets, bad) = noop_core::ipallow::parse_allow_list(raw);
             if !bad.is_empty() {
                 tracing::error!("HUB_ALLOW_IPS: ignored {}", bad.join(" "));
             }
@@ -62,6 +65,7 @@ impl Config {
             vapid_public: var("HUB_VAPID_PUBLIC"),
             vapid_private: var("HUB_VAPID_PRIVATE"),
             allow_ips,
+            allow_ips_raw,
         })
     }
 }
@@ -94,6 +98,8 @@ pub struct App {
     pub http: reqwest::Client,
     /// Requests per route today.
     pub usage: crate::ops::Usage,
+    /// Addresses machines reported from, and when: the allow-list editor warns before shutting one out.
+    pub machine_ips: Mutex<HashMap<String, i64>>,
     me: std::sync::Weak<App>,
 }
 
@@ -123,6 +129,7 @@ impl App {
             me: me.clone(),
             vapid,
             usage: crate::ops::Usage::default(),
+            machine_ips: Mutex::new(HashMap::new()),
             http: reqwest::Client::builder().user_agent("noop-server").build().expect("HTTP client"),
             db: Mutex::new(conn),
             cfg,

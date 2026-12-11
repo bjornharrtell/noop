@@ -279,3 +279,57 @@ async fn answering_a_card_in_the_app_resumes_its_task() {
     assert!(std::fs::read_to_string(ctx.mirror().join("tasks/inbox/T-0001.md")).unwrap().contains("A: **A**"));
     std::fs::remove_dir_all(h).ok();
 }
+
+struct MakesTask;
+impl Agent for MakesTask {
+    fn run<'a>(&'a self, _prompt: &'a str, _cwd: &'a Path) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+        Box::pin(async { Ok(r#"{"action":"task","title":"Look at the picture","details":"as asked","text":"On it."}"#.to_string()) })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_only_message_in_a_channel_becomes_a_task_with_the_file() {
+    let base = server().await;
+    let h = home("files");
+    let ctx = Ctx::new(&base, "k", &h);
+    let session = owner_session(&ctx).await;
+    std::fs::create_dir_all(ctx.mirror().join("channels")).unwrap();
+    std::fs::write(ctx.mirror().join("channels/web.md"), "---\nname: Web\n---\n").unwrap();
+    noop_agent::commit(&ctx, "channel").await.unwrap();
+
+    let http = reqwest::Client::new();
+    let body = "--x\r\nContent-Disposition: form-data; name=\"file\"; filename=\"shot.md\"\r\nContent-Type: text/markdown\r\n\r\nthe button is broken\r\n--x--\r\n";
+    let up: serde_json::Value = http
+        .post(format!("{base}/api/uploads"))
+        .bearer_auth(&session)
+        .header("content-type", "multipart/form-data; boundary=x")
+        .body(body)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let url = up["url"].as_str().unwrap_or_else(|| panic!("uploaded: {up}")).to_string();
+    let r = http
+        .post(format!("{base}/api/messages"))
+        .bearer_auth(&session)
+        .json(&json!({ "text": "", "attachments": [url], "channel": "web" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+
+    let step = bridge::step(&ctx, "host-a", &MakesTask, 0).await.unwrap();
+    assert_eq!(step.answered, 1);
+    let task = noop_agent::work::read_doc(&ctx.mirror().join("tasks/inbox/T-0001.md")).unwrap();
+    assert_eq!(task.meta.get("channel").map(String::as_str), Some("web"));
+    assert!(task.body.contains("the button is broken") && task.body.contains("/attachments/"), "{}", task.body);
+    let saved = ctx.home.join("attachments").join(url.rsplit('/').next().unwrap());
+    assert_eq!(std::fs::read_to_string(saved).unwrap(), "the button is broken");
+
+    let feed: serde_json::Value = http.get(format!("{base}/api/feed?since=")).bearer_auth(&session).send().await.unwrap().json().await.unwrap();
+    let reply = feed["events"].as_array().unwrap().iter().find(|e| e["text"] == "On it.").expect("replied");
+    assert_eq!(reply["channel"], "web", "answered where it was asked");
+    std::fs::remove_dir_all(h).ok();
+}

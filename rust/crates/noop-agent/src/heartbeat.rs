@@ -138,6 +138,14 @@ pub fn status(ctx: &Ctx, host: &str, busy: usize) -> serde_json::Value {
         "channels_revision": channels_revision(ctx),
         "hosts": [{
             "host": host,
+            "caps": crate::machine::caps(ctx, host),
+            "os": crate::machine::os(),
+            "arch": crate::machine::arch(),
+            "clis": ["copilot"],
+            "running": crate::machine::running(ctx, host),
+            // the app shows this as the version the machine runs
+            "rev": env!("CARGO_PKG_VERSION"),
+            "update": crate::remote_update::report(ctx),
             "online": true,
             "busy": busy,
             // the app marks the primary machine wherever it lists machines
@@ -219,14 +227,15 @@ pub fn settings_view(ctx: &Ctx) -> serde_json::Value {
     })
 }
 
-/// Send it. Errors are returned so the caller can journal them; the loop keeps going either way.
-pub async fn push(ctx: &Ctx, host: &str, busy: usize) -> Result<(), String> {
+/// Send it. The answer carries the owner's pending "update all machines" request, if there is one. Errors are returned
+/// so the caller can journal them; the loop keeps going either way.
+pub async fn push(ctx: &Ctx, host: &str, busy: usize) -> Result<Option<String>, String> {
     let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
     let insights = crate::insights::compute(ctx, now_ms, &crate::work::today());
     let body = json!({ "status": status(ctx, host, busy), "settings": settings_view(ctx), "insights": insights });
-    let (code, _) = ctx.call("PUT", "/api/host/state", Some(body)).await?;
+    let (code, answer) = ctx.call("PUT", "/api/host/state", Some(body)).await?;
     if code == 200 {
-        Ok(())
+        Ok(answer.get("update").and_then(|v| v.as_str()).map(String::from))
     } else {
         Err(format!("host state: server answered {code}"))
     }

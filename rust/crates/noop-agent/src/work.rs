@@ -90,6 +90,15 @@ pub fn queue_task(ctx: &Ctx, title: &str, details: &str, priority: &str, agent: 
     Ok(id)
 }
 
+/// Note the channel a queued task was asked for in.
+pub fn set_channel(ctx: &Ctx, id: &str, channel: &str) -> Result<(), String> {
+    let path = tasks_dir(ctx, "inbox").join(format!("{id}.md"));
+    let doc = read_doc(&path)?;
+    let mut meta = doc.meta.clone();
+    meta.insert("channel".into(), channel.to_string());
+    write_doc(&path, &meta, &doc.body)
+}
+
 /// Task files waiting for a machine, most important first.
 pub fn inbox(ctx: &Ctx) -> Vec<PathBuf> {
     let rank = |p: &str| match p {
@@ -174,13 +183,14 @@ pub struct Done {
 /// One round: claim the next task, run the agent on it, record the outcome. `Ok(None)` means nothing was waiting.
 pub async fn work_once(ctx: &Ctx, host: &str, agent: &dyn Agent) -> Result<Option<Done>, String> {
     crate::pull(ctx).await?;
-    // a task pinned to another machine (a per-machine routine's copy) is that machine's to run
+    // a task pinned to another machine, or needing what this one lacks, is left for a machine that fits
+    let caps = crate::machine::caps(ctx, host);
     let mine = |p: &PathBuf| {
-        let pin = read_doc(p).ok().and_then(|d| d.meta.get("host").cloned()).unwrap_or_default();
-        pin.is_empty() || pin == "any" || pin == host
+        let Ok(d) = read_doc(p) else { return true };
+        // and one waiting out a model outage is left alone until its time
+        let waiting = d.meta.get("not_before").and_then(|t| t.parse::<u64>().ok()).is_some_and(|t| t > now_secs());
+        !waiting && crate::machine::can_run(&d.meta, host, &caps)
     };
-    // a task waiting out a model outage is left alone until its time
-    let mine = |p: &PathBuf| mine(p) && read_doc(p).ok().and_then(|d| d.meta.get("not_before")?.parse::<u64>().ok()).is_none_or(|t| t <= now_secs());
     let Some(path) = inbox(ctx).into_iter().find(mine) else { return Ok(None) };
     let Some(active) = claim(ctx, &path, host).await? else { return Ok(None) };
     let doc = read_doc(&active)?;
@@ -191,9 +201,10 @@ pub async fn work_once(ctx: &Ctx, host: &str, agent: &dyn Agent) -> Result<Optio
     for f in crate::context::archive_agent_memory(&mem, &id, &today()) {
         journal(ctx, host, &format!("{id} archived old lessons to {}", f.strip_prefix(ctx.mirror()).unwrap_or(&f).display()));
     }
+    let request = crate::attachments::localize(ctx, doc.body.trim()).await;
     let mut prompt = format!(
         "{title}\n\n{}\n\n{}\n\n{}",
-        doc.body.trim(),
+        request,
         crate::context::prompt_context(ctx, &agent_id),
         crate::proposals::PROMPT_NOTE
     );
@@ -377,6 +388,10 @@ pub async fn event_ref(ctx: &Ctx, host: &str, kind: &str, text: &str, task: Opti
     let mut body = serde_json::json!({ "from": host, "kind": kind, "text": text });
     if let Some(t) = task {
         body["ref"] = t.into();
+        // a task started in a channel reports there
+        if let Some(c) = task_channel(ctx, t) {
+            body["channel"] = c.into();
+        }
     }
     let (code, _) = ctx.call("POST", "/api/events", Some(body)).await?;
     if code == 200 {
@@ -384,6 +399,15 @@ pub async fn event_ref(ctx: &Ctx, host: &str, kind: &str, text: &str, task: Opti
     } else {
         Err(format!("event: server answered {code}"))
     }
+}
+
+/// The channel a task was asked for in.
+fn task_channel(ctx: &Ctx, id: &str) -> Option<String> {
+    ["active", "inbox", "blocked", "done"]
+        .iter()
+        .find_map(|k| read_doc(&tasks_dir(ctx, k).join(format!("{id}.md"))).ok())
+        .and_then(|d| d.meta.get("channel").cloned())
+        .filter(|c| !c.is_empty())
 }
 
 /// `s` cut to `max` characters, saying so.
