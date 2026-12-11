@@ -403,6 +403,14 @@ async fn work_forever(c: &noop_agent::Ctx, agent: &dyn noop_agent::work::Agent, 
                 Err(e) => eprintln!("supervisor: {e}"),
             }
         }
+        // cards not posted yet (the supervisor's, or one whose message failed): no request when there are none
+        match noop_agent::decisions::announce_pending(c, host).await {
+            Ok(n) if n > 0 => {
+                let _ = noop_agent::commit(c, &format!("[{host}] asked the owner")).await;
+            }
+            Ok(_) => {}
+            Err(e) => eprintln!("decisions: {e}"),
+        }
         // proposed follow-ups become one numbered card for the owner (primary only; local unless a card is sent)
         if noop_agent::heartbeat::is_primary(c, host) {
             match noop_agent::proposals::propose_batch(c, host, now) {

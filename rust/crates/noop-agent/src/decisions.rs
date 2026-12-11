@@ -99,6 +99,9 @@ pub fn open_card(
         existing.question = question.to_string();
         existing.options = if options.is_empty() { "A: approve\nB: reject".into() } else { options.join("\n") };
         existing.body = body.to_string();
+        // a new question is posted again
+        existing.meta.remove("announced");
+        existing.meta.remove("recommendation");
         write_card(ctx, &existing)?;
         existing
     } else {
@@ -211,6 +214,118 @@ pub fn chosen_options(options: &str, answer: &str) -> String {
     )
 }
 
+/// What the run prompt asks for, so a question comes back in a shape this module reads.
+pub const PROMPT_NOTE: &str = "If you cannot finish without the owner choosing (a merge, a release, spending money, deleting something, \
+or a real product choice), first do all the work that does not depend on the answer, then end your answer with a fenced block whose \
+info string is `decision`, holding JSON like {\"question\": \"<one short sentence>\", \"options\": [\"A: ...\", \"B: ...\"], \
+\"recommendation\": \"A\", \"context\": \"<what the owner needs to know to choose>\"}. The task waits for the answer and then runs \
+again. Do not ask about things you can decide yourself.";
+
+/// A question a run ended with.
+#[derive(Debug, PartialEq)]
+pub struct Ask {
+    pub question: String,
+    /// `A: ...` lines.
+    pub options: Vec<String>,
+    pub recommendation: String,
+    pub context: String,
+}
+
+/// The `decision` block of a run's answer, and the answer without it. None when there is no readable block.
+pub fn parse_ask(answer: &str) -> Option<(Ask, String)> {
+    const FENCE: &str = "```decision";
+    let start = answer.rfind(FENCE)?;
+    let rest = &answer[start + FENCE.len()..];
+    // the closing fence is on its own line, so backticks inside the JSON do not end the block
+    let end = rest.find("\n```")?;
+    let v: serde_json::Value = serde_json::from_str(rest[..end].trim()).ok()?;
+    // card fields are single lines, and `|` separates the options
+    let line = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").replace('|', "/");
+    let question: String = line(v.get("question")?.as_str()?).chars().take(200).collect();
+    let options: Vec<String> = v
+        .get("options")
+        .and_then(|o| o.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|o| o.as_str())
+        .map(line)
+        .filter(|o| !o.is_empty())
+        .take(6)
+        .enumerate()
+        .map(|(i, o)| {
+            let letter = (b'A' + i as u8) as char;
+            let b = o.as_bytes();
+            let text = if b.len() > 2 && b[0].is_ascii_uppercase() && (b[1] == b':' || b[1] == b'.') { o[2..].trim() } else { o.as_str() };
+            format!("{letter}: {text}")
+        })
+        .collect();
+    if question.is_empty() {
+        return None;
+    }
+    let get = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+    let ask = Ask { question, options, recommendation: line(&get("recommendation")), context: get("context") };
+    let after = rest[end + 4..].trim();
+    let text = format!("{}\n\n{after}", answer[..start].trim_end()).trim().to_string();
+    Some((ask, text))
+}
+
+/// Note which option the asking agent recommends.
+pub fn recommend(ctx: &Ctx, id: &str, recommendation: &str) -> Result<(), String> {
+    let Some(mut card) = open(ctx).into_iter().find(|c| c.id == id) else { return Ok(()) };
+    if recommendation.is_empty() {
+        return Ok(());
+    }
+    card.meta.insert("recommendation".into(), recommendation.to_string());
+    write_card(ctx, &card)
+}
+
+/// Questions about actions that cannot be undone are never answered from a precedent.
+pub fn only_the_owner(question: &str, options: &[String]) -> bool {
+    let text = format!("{question} {}", options.join(" ")).to_lowercase();
+    ["merge", "release", "publish", "deploy", "delete", "remove", "drop", "push", "pay", "buy", "send", "token", "secret"]
+        .iter()
+        .any(|w| text.contains(w))
+}
+
+/// Post every open card the owner has not been shown yet, linked to the card so the app offers its options as buttons.
+/// The event id is the card's and its question's, so two machines posting it make one message. Returns how many.
+pub async fn announce_pending(ctx: &Ctx, host: &str) -> Result<usize, String> {
+    let mut posted = 0;
+    for mut card in open(ctx).into_iter().filter(|c| c.id.starts_with("D-") && !c.meta.contains_key("announced")) {
+        let options: Vec<&str> = card.options.lines().filter(|o| !o.is_empty()).collect();
+        let context = card.body.split_once("## Context\n").map(|(_, rest)| rest.split("\n## ").next().unwrap_or("").trim()).unwrap_or("");
+        // the app shows the first line as the question, the options as buttons, and marks the recommended one
+        let mut text = card.question.clone();
+        if !context.is_empty() {
+            text.push_str(&format!("\n\n{}", context.chars().take(4000).collect::<String>()));
+        }
+        text.push_str(&format!("\n\n{}", options.join("\n")));
+        if let Some(r) = card.meta.get("recommendation").filter(|r| !r.is_empty()) {
+            text.push_str(&format!("\n\nRecommended: *{r}*"));
+        }
+        let key = &crate::sha256hex(card.question.as_bytes())[..8];
+        let mut event = serde_json::json!({
+            "id": format!("card-{}-{key}", card.id),
+            "from": host,
+            "kind": "decision",
+            "ref": card.id,
+            "text": text,
+            "options": options,
+        });
+        if let Some(channel) = crate::work::task_channel(ctx, &card.task) {
+            event["channel"] = channel.into();
+        }
+        let (code, _) = ctx.call("POST", "/api/events", Some(event)).await?;
+        if code != 200 {
+            return Err(format!("event: server answered {code}"));
+        }
+        card.meta.insert("announced".into(), crate::work::chrono_like_now());
+        write_card(ctx, &card)?;
+        posted += 1;
+    }
+    Ok(posted)
+}
+
 /// What the judge decided.
 #[derive(Debug, PartialEq)]
 pub enum Judgement {
@@ -265,6 +380,30 @@ pub async fn judge(ctx: &Ctx, id: &str, agent: &dyn crate::work::Agent) -> Resul
     let why = json.get("why").and_then(|v| v.as_str()).unwrap_or("a precedent covers it");
     answer(ctx, id, &picked, "system (precedent)", why)?;
     Ok(Judgement::Precedent(picked))
+}
+
+#[cfg(test)]
+mod ask_tests {
+    use super::*;
+
+    #[test]
+    fn a_question_is_read_from_the_answer() {
+        let answer = "Prepared the branch.\n\n```decision\n{\"question\": \"Merge it now?\", \"options\": [\"yes, merge\", \"B: wait | later\"], \"recommendation\": \"A\", \"context\": \"CI is `green`.\"}\n```\n";
+        let (ask, rest) = parse_ask(answer).unwrap();
+        assert_eq!(ask.question, "Merge it now?");
+        assert_eq!(ask.options, ["A: yes, merge", "B: wait / later"]);
+        assert_eq!((ask.recommendation.as_str(), ask.context.as_str()), ("A", "CI is `green`."));
+        assert_eq!(rest, "Prepared the branch.");
+        assert!(parse_ask("no block").is_none());
+        assert!(parse_ask("```decision\nnot json\n```").is_none());
+    }
+
+    #[test]
+    fn irreversible_questions_are_the_owners() {
+        assert!(only_the_owner("Merge it now?", &[]));
+        assert!(only_the_owner("What next?", &["A: delete the branch".into()]));
+        assert!(!only_the_owner("Which colour for the header?", &["A: blue".into(), "B: green".into()]));
+    }
 }
 
 #[cfg(test)]

@@ -414,3 +414,49 @@ async fn a_task_needing_what_this_machine_lacks_is_left_alone() {
     assert!(p.is_file());
     std::fs::remove_dir_all(h).ok();
 }
+
+struct Asks(&'static str);
+impl Agent for Asks {
+    fn run<'a>(&'a self, prompt: &'a str, _cwd: &'a Path) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+        let out = if prompt.starts_with("You decide whether") {
+            r#"{"settled": true, "answer": "A: blue", "why": "same question"}"#.to_string()
+        } else {
+            format!("Mocked it up.\n\n```decision\n{{\"question\": \"{}\", \"options\": [\"A: blue\", \"B: green\"], \"recommendation\": \"A\"}}\n```", self.0)
+        };
+        Box::pin(async move { Ok(out) })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_asks_the_owner_with_buttons_and_the_next_time_uses_the_answer() {
+    let base = server().await;
+    let h = home("asks");
+    let a = Ctx::new(&base, "k", &h);
+    task(&a, "T-0001", "paint the header", "high");
+    noop_agent::commit(&a, "plan").await.unwrap();
+    let agent = Asks("Which colour?");
+
+    work::work_once(&a, "host-a", &agent).await.unwrap().unwrap();
+    assert!(a.mirror().join("tasks/blocked/T-0001.md").is_file(), "it waits, it is not done");
+    assert!(!a.mirror().join("tasks/done/T-0001.md").exists());
+    let events = || async {
+        let (_, b) = a.call("GET", "/api/host/export?table=events&after=0&limit=100", None).await.unwrap();
+        b["rows"].as_array().unwrap().iter().map(|r| serde_json::from_str::<serde_json::Value>(r["json"].as_str().unwrap()).unwrap()).collect::<Vec<_>>()
+    };
+    let card = events().await.into_iter().find(|e| e["kind"] == "decision").expect("posted");
+    assert_eq!(card["ref"], "D-0001", "linked to the card, so the app shows buttons");
+    assert_eq!(card["options"], serde_json::json!(["A: blue", "B: green"]));
+    assert!(card["text"].as_str().unwrap().contains("Recommended: *A*"));
+    // posting again does nothing
+    assert_eq!(noop_agent::decisions::announce_pending(&a, "host-a").await.unwrap(), 0);
+
+    assert!(noop_agent::decisions::answer(&a, "D-0001", "A", "owner", "").unwrap());
+    std::fs::remove_file(a.mirror().join("tasks/inbox/T-0001.md")).unwrap();
+    task(&a, "T-0002", "paint the footer", "high");
+    noop_agent::commit(&a, "more").await.unwrap();
+    work::work_once(&a, "host-a", &agent).await.unwrap().unwrap();
+    let t = work::read_doc(&a.mirror().join("tasks/inbox/T-0002.md")).unwrap();
+    assert!(t.body.contains("> A: blue"), "resumed with the earlier answer: {}", t.body);
+    assert_eq!(events().await.iter().filter(|e| e["kind"] == "decision").count(), 1, "the owner was not asked twice");
+    std::fs::remove_dir_all(h).ok();
+}

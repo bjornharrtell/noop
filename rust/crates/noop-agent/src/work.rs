@@ -90,6 +90,47 @@ pub fn queue_task(ctx: &Ctx, title: &str, details: &str, priority: &str, agent: 
     Ok(id)
 }
 
+/// Park a task on the question its run ended with: an earlier answer of the owner settles it, or the owner is asked.
+async fn wait_for_answer(
+    ctx: &Ctx,
+    host: &str,
+    agent: &dyn Agent,
+    task: &BTreeMap<String, String>,
+    body: &str,
+    result: &str,
+    ask: &crate::decisions::Ask,
+) -> Result<(), String> {
+    let id = task.get("id").cloned().unwrap_or_default();
+    let mut meta = task.clone();
+    meta.remove("claimed_by");
+    meta.remove("started");
+    let context = if ask.context.is_empty() { result.trim() } else { &ask.context };
+    let next = format!("{}\n\n## Run {} on {host}\n{}\n\n## Context\n{context}\n", body.trim_end(), chrono_like_now(), result.trim());
+    write_doc(&tasks_dir(ctx, "inbox").join(format!("{id}.md")), &meta, &next)?;
+    std::fs::remove_file(tasks_dir(ctx, "active").join(format!("{id}.md"))).ok();
+    let options: Vec<&str> = ask.options.iter().map(String::as_str).collect();
+    let card = crate::decisions::open_card(ctx, &meta, &ask.question, &options, meta.get("agent").map(String::as_str).unwrap_or(""), &next)?;
+    crate::decisions::recommend(ctx, &card.id, &ask.recommendation)?;
+    journal(ctx, host, &format!("⏸ {id} asks the owner ({}): {}", card.id, ask.question));
+    // once per task, so a run that keeps asking the same thing reaches the owner
+    if !meta.contains_key("precedent") && !crate::decisions::only_the_owner(&ask.question, &ask.options) {
+        // a judge that cannot run leaves the question to the owner
+        if let Ok(crate::decisions::Judgement::Precedent(answer)) = crate::decisions::judge(ctx, &card.id, agent).await {
+            let path = tasks_dir(ctx, "inbox").join(format!("{id}.md"));
+            let resumed = read_doc(&path)?;
+            let mut m = resumed.meta.clone();
+            m.insert("precedent".into(), card.id.clone());
+            write_doc(&path, &m, &resumed.body)?;
+            journal(ctx, host, &format!("⚖️ {} answered from an earlier decision: {answer}", card.id));
+            crate::commit(ctx, &format!("[{host}] {id} {} from precedent", card.id)).await?;
+            let note = format!("{} Answered as you did before: {answer}", ask.question);
+            return event_ref(ctx, host, "notice", &note, Some(&id)).await;
+        }
+    }
+    crate::decisions::announce_pending(ctx, host).await?;
+    crate::commit(ctx, &format!("[{host}] {id} waits for {}", card.id)).await.map(|_| ())
+}
+
 /// Note the channel a queued task was asked for in.
 pub fn set_channel(ctx: &Ctx, id: &str, channel: &str) -> Result<(), String> {
     let path = tasks_dir(ctx, "inbox").join(format!("{id}.md"));
@@ -208,6 +249,8 @@ pub async fn work_once(ctx: &Ctx, host: &str, agent: &dyn Agent) -> Result<Optio
         crate::context::prompt_context(ctx, &agent_id),
         crate::proposals::PROMPT_NOTE
     );
+    prompt.push_str("\n\n");
+    prompt.push_str(crate::decisions::PROMPT_NOTE);
     // a repo task runs in its own worktree, never in the owner's checkout
     let repo = doc.meta.get("repo").cloned();
     let (c2, id2, repo2) = (ctx.clone(), id.clone(), repo.clone());
@@ -299,12 +342,19 @@ pub async fn work_once(ctx: &Ctx, host: &str, agent: &dyn Agent) -> Result<Optio
                     meta.get("agent").map(String::as_str).unwrap_or(""),
                     &format!("{}\n\n## Failure\n{e}\n", doc.body.trim()),
                 )?;
-                event_ref(ctx, host, "decision", &format!("{id}: {question} ({})", card.id), Some(&id)).await?;
+                journal(ctx, host, &format!("⏸ {id} asks the owner ({})", card.id));
+                crate::decisions::announce_pending(ctx, host).await?;
             }
             crate::commit(ctx, &msg).await?;
             event_ref(ctx, host, "result", &msg, Some(&id)).await?;
             return Err(e);
         }
+    };
+
+    // the run may end with a question for the owner instead of a result
+    let (ask, result) = match crate::decisions::parse_ask(&result) {
+        Some((ask, rest)) => (Some(ask), rest),
+        None => (None, result),
     };
 
     // work the run found but was not asked for: proposed to the owner (or queued, by the autonomy level)
@@ -332,6 +382,11 @@ pub async fn work_once(ctx: &Ctx, host: &str, agent: &dyn Agent) -> Result<Optio
         std::fs::remove_file(&active).ok();
         journal(ctx, host, &format!("{id} runs again with the owner's follow-up"));
         crate::commit(ctx, &format!("[{host}] {id} again with follow-up")).await?;
+        return Ok(Some(Done { id, result }));
+    }
+
+    if let Some(ask) = ask {
+        wait_for_answer(ctx, host, agent, &doc.meta, &body, &result, &ask).await?;
         return Ok(Some(Done { id, result }));
     }
 
@@ -402,7 +457,7 @@ pub async fn event_ref(ctx: &Ctx, host: &str, kind: &str, text: &str, task: Opti
 }
 
 /// The channel a task was asked for in.
-fn task_channel(ctx: &Ctx, id: &str) -> Option<String> {
+pub fn task_channel(ctx: &Ctx, id: &str) -> Option<String> {
     ["active", "inbox", "blocked", "done"]
         .iter()
         .find_map(|k| read_doc(&tasks_dir(ctx, k).join(format!("{id}.md"))).ok())

@@ -268,6 +268,9 @@ Slack, and the AI-account features. The merged web app has controls for some of 
 - Replies and task results go to the channel the request was made in.
 - "Update all machines" works. It needs the root unit that `sudo noop install-service` sets up (`noop-update.path`),
   which only runs `noop self-update` and restarts the agent.
+- A run can end with a question; the task waits and the owner gets a card with one-tap answers. Failure and
+  stuck-task cards are posted the same way. A repeat question is answered from the owner's earlier answer, except
+  for merging, releasing, deleting and the like.
 - The IP allow-list can be edited in the app. A saved list replaces `HUB_ALLOW_IPS`; if it locks you out, run
   `sudo -u noop noop-server allow-ips reset` on the server.
 
