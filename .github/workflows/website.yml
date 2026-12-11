@@ -45,7 +45,8 @@ jobs:
           path: website/dist
 
   deploy:
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    # Upstream only: on a fork this would replace the Pages site that server-release.yml publishes, installer included.
+    if: github.repository == 'huacnlee/noop' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     needs: build
     runs-on: ubuntu-latest
     permissions:
