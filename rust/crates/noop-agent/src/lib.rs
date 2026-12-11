@@ -33,6 +33,7 @@ pub mod context;
 pub mod seed;
 pub mod resources;
 pub mod followup;
+pub mod insights;
 pub mod cancel;
 pub mod security;
 pub mod proposals;

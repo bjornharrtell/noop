@@ -75,6 +75,17 @@ pub async fn step(ctx: &Ctx, host: &str, agent: &dyn Agent, wait_secs: u64) -> R
                         out.files = true;
                     }
                 }
+                // the owner ignored deliveries on the Insights page
+                "dismiss_verify" => {
+                    let ids: Vec<&str> = item.get("ids").and_then(|v| v.as_array()).into_iter().flatten().filter_map(|v| v.as_str()).collect();
+                    crate::pull(ctx).await?;
+                    let n = crate::insights::dismiss(ctx, &ids, &crate::work::today())?;
+                    if n > 0 {
+                        journal(ctx, host, &format!("👌 owner: {n} deliveries need no check"));
+                        crate::commit(ctx, &format!("[{host}] ignore unchecked deliveries")).await?;
+                        out.files = true;
+                    }
+                }
                 // an owner action the app sends as an operation; renaming a task is the one this agent knows
                 "op" => {
                     let op = item.get("op").cloned().unwrap_or_default();

@@ -256,7 +256,9 @@ Merged upstream up to `331f742` and ported:
 - Task rename from the app (16cc94f; not from chat).
 - The verification, review and experiment policies in `noop seed` (3cdf494).
 
-Not ported: Insights, capability tags, merging or pushing in listed repos, PR status in chat, showing a saved secret,
+Insights (b855bb8, fa1d88e) was ported in 0.1.35.
+
+Not ported: capability tags, merging or pushing in listed repos, PR status in chat, showing a saved secret,
 Slack, and the AI-account features. The merged web app has controls for some of these that this server does not answer.
 
 ## Moving from Cloudflare

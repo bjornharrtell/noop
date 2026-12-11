@@ -373,6 +373,39 @@ pub fn routes(app: &Arc<App>, c: &Connection, req: &Req, w: &Who) -> rusqlite::R
             }
             ok(json!({ "ok": true, "id": id, "title": title }))
         }
+        // computed by the machine and sent with its report; null until the first one
+        (Method::GET, "/api/insights") => ok(kv_get(c, "insights").unwrap_or(Value::Null)),
+        (Method::POST, "/api/insights/dismiss") => {
+            if machine {
+                return Ok(Some(err("forbidden", 403)));
+            }
+            let b = req.json().unwrap_or(Value::Null);
+            let ids: Vec<&str> =
+                b.get("ids").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).filter(|id| CANCEL_ID.is_match(id)).take(500).collect();
+            if ids.is_empty() {
+                return Ok(Some(err("ids required", 400)));
+            }
+            to_inbox(app, c, json!({ "type": "dismiss_verify", "ids": ids }))?;
+            // dropped from the stored copy now, so a reload before the machine's next report does not bring them back
+            if let Some(mut cur) = kv_get(c, "insights") {
+                let gone = |v: &Value| v.as_str().is_some_and(|s| ids.contains(&s));
+                if let Some(groups) = cur.get_mut("verify").and_then(Value::as_array_mut) {
+                    for g in groups.iter_mut() {
+                        if let Some(a) = g.get_mut("ids").and_then(Value::as_array_mut) {
+                            a.retain(|id| !gone(id));
+                        }
+                        for list in ["oldest", "tasks"] {
+                            if let Some(a) = g.get_mut(list).and_then(Value::as_array_mut) {
+                                a.retain(|t| !gone(&t["id"]));
+                            }
+                        }
+                    }
+                    groups.retain(|g| g["ids"].as_array().is_some_and(|a| !a.is_empty()));
+                }
+                kv_set(c, "insights", &cur)?;
+            }
+            ok(json!({ "ok": true, "ids": ids }))
+        }
         (Method::GET, "/api/channels") => ok(tools::channels_view(&DbStore(c), app.now(), 100)),
         (Method::GET, "/api/channels/feed") => {
             let view = tools::channels_view(&DbStore(c), app.now(), 100);
@@ -428,6 +461,9 @@ pub fn routes(app: &Arc<App>, c: &Connection, req: &Req, w: &Who) -> rusqlite::R
             }
             if let Some(settings) = b.get("settings").filter(|s| !is_falsy(s)) {
                 kv_set(c, "settings", settings)?;
+            }
+            if let Some(insights) = b.get("insights").filter(|s| !is_falsy(s)) {
+                kv_set(c, "insights", insights)?;
             }
             touch_host(app, c)?;
             if b.get("status").is_some_and(|s| !is_falsy(s)) {

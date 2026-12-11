@@ -221,7 +221,9 @@ pub fn settings_view(ctx: &Ctx) -> serde_json::Value {
 
 /// Send it. Errors are returned so the caller can journal them; the loop keeps going either way.
 pub async fn push(ctx: &Ctx, host: &str, busy: usize) -> Result<(), String> {
-    let body = json!({ "status": status(ctx, host, busy), "settings": settings_view(ctx) });
+    let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+    let insights = crate::insights::compute(ctx, now_ms, &crate::work::today());
+    let body = json!({ "status": status(ctx, host, busy), "settings": settings_view(ctx), "insights": insights });
     let (code, _) = ctx.call("PUT", "/api/host/state", Some(body)).await?;
     if code == 200 {
         Ok(())
