@@ -261,6 +261,14 @@ Insights (b855bb8, fa1d88e) was ported in 0.1.35.
 Not ported: capability tags, merging or pushing in listed repos, PR status in chat, showing a saved secret,
 Slack, and the AI-account features. The merged web app has controls for some of these that this server does not answer.
 
+## Added in 0.1.37
+
+- Merged upstream through `4f01099` (NSH 0.10). The Insights page is gone upstream, so it is gone here too.
+- All tasks: status filter, sort order and a result line; the task page shows a finished task's result as its run.
+- `[host] max_parallel = 0` makes a machine a coordinator that takes no tasks.
+- Follow-ups stop at `[fleet] max_followup_depth` (4); what was left is journaled and kept in the task.
+- `noop learn` redacts a CLI's login link.
+
 ## Added in 0.1.36
 
 - Files attached to a chat message are downloaded to `~/.noop/attachments/` and listed in the task.

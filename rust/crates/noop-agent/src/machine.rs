@@ -64,6 +64,15 @@ pub fn can_run(meta: &BTreeMap<String, String>, host: &str, caps: &[String]) -> 
         .all(|r| r.split('|').any(|alt| caps.iter().any(|c| c == alt.trim())))
 }
 
+/// `[host] max_parallel = 0`: this machine keeps answering, scheduling and judging but takes no tasks.
+pub fn worker_disabled(ctx: &Ctx) -> bool {
+    std::fs::read_to_string(ctx.mirror().join("config.toml"))
+        .ok()
+        .and_then(|t| t.parse::<toml::Value>().ok())
+        .and_then(|d| d.get("host")?.get("max_parallel")?.as_integer())
+        .is_some_and(|n| n <= 0)
+}
+
 /// The tasks this machine is running now.
 pub fn running(ctx: &Ctx, host: &str) -> Vec<Value> {
     let mut out: Vec<Value> = std::fs::read_dir(ctx.mirror().join("tasks/active"))

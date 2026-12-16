@@ -84,12 +84,18 @@ fn drop_long_tokens(s: &str) -> String {
 /// Secrets, keys and email addresses out of a text.
 pub fn redact(s: &str) -> String {
     let mut out = drop_long_tokens(s);
+    out = LOGIN_LINK.replace_all(&out, "${1}cli=[REDACTED]").into_owned();
     out = ASSIGNED.replace_all(&out, "${1}[REDACTED]").into_owned();
     for re in SECRETS.iter() {
         out = re.replace_all(&out, "[REDACTED]").into_owned();
     }
     EMAIL.replace_all(&out, "[email]").into_owned()
 }
+
+/// A CLI's login link: the `cli=` challenge in it is a credential.
+static LOGIN_LINK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)(\bhttps?://(?:[\w.-]+|\[[\da-f:.]+\])(?::\d+)?/login\?(?:[^\s"'`<>()\[\]#*&]*&)?)cli=[^&\s"'`<>()\[\]#*]+"#).unwrap()
+});
 
 // ---------------------------------------------------------------- filters
 
@@ -447,6 +453,8 @@ mod tests {
         assert!(!r.contains("abc123def") && !r.contains("ghp_") && !r.contains("me@example.com"), "{r}");
         assert!(r.contains("token: [REDACTED]") && r.contains("[email]"), "{r}");
         assert_eq!(redact("plain words"), "plain words");
+        let link = redact("open http://192.168.1.5:8787/login?host=a&cli=SECRETCHALLENGE123 now");
+        assert!(!link.contains("SECRETCHALLENGE123") && link.contains("host=a&cli=[REDACTED]"), "{link}");
         assert_eq!(redact(&format!("a {} b", "x".repeat(2500))), "a [REDACTED] b");
     }
 

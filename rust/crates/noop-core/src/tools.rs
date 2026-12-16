@@ -110,7 +110,32 @@ pub fn history_row(f: &FileRow, folder: &str) -> Map<String, Value> {
     put(&mut o, "attempt", m.get("attempt"));
     put(&mut o, "cli", m.get("cli_used"));
     put(&mut o, "model", m.get("model"));
+    if let Some(summary) = last_summary(&f.text) {
+        o.insert("summary".into(), summary.into());
+    }
     o
+}
+
+/// One line on the task's latest outcome: its last `## Run` summary, else the first line of the `## Result` this
+/// agent writes when a task finishes.
+fn last_summary(text: &str) -> Option<String> {
+    let line = match RUN.captures_iter(text).last() {
+        Some(r) => r[5].trim().to_string(),
+        None => text.rsplit_once("\n## Result\n")?.1.lines().map(str::trim).find(|l| !l.is_empty())?.to_string(),
+    };
+    (!line.is_empty()).then(|| utf16_prefix(&line, 200))
+}
+
+/// The history's status filter: each choice and the task states it covers.
+fn filter_states(choice: &str) -> Option<&'static [&'static str]> {
+    match choice {
+        "active" => Some(&["active"]),
+        "waiting" => Some(&["inbox", "waiting", "nohost", "parked"]),
+        "blocked" => Some(&["blocked"]),
+        "done" => Some(&["done"]),
+        "failed" => Some(&["failed", "cancelled"]),
+        _ => None,
+    }
 }
 
 fn updated_of(r: &Map<String, Value>) -> String {
@@ -118,8 +143,9 @@ fn updated_of(r: &Map<String, Value>) -> String {
 }
 
 /// Every task the fleet has, newest first, a page at a time.
-pub fn task_history(st: &dyn Store, query: &str, offset: f64, limit: f64) -> Value {
+pub fn task_history(st: &dyn Store, query: &str, offset: f64, limit: f64, state: &str, sort: &str) -> Value {
     let q = query.trim().to_lowercase();
+    let states = filter_states(state);
     let mut seen = HashSet::new();
     let mut all: Vec<Map<String, Value>> = Vec::new();
     for s in HISTORY_STATES {
@@ -133,12 +159,18 @@ pub fn task_history(st: &dyn Store, query: &str, offset: f64, limit: f64) -> Val
                 continue; // a task copied in two folders mid-sync shows once
             }
             let hay = format!("{id} {} {}", r["title"].as_str().unwrap_or(""), r.get("agent").and_then(Value::as_str).unwrap_or("")).to_lowercase();
-            if q.is_empty() || hay.contains(&q) {
+            let wanted = states.is_none_or(|s| s.contains(&r["state"].as_str().unwrap_or("")));
+            if wanted && (q.is_empty() || hay.contains(&q)) {
                 all.push(r);
             }
         }
     }
-    all.sort_by_key(|r| std::cmp::Reverse(updated_of(r)));
+    // newest last change, or newest created first
+    let by_created = sort == "created";
+    all.sort_by_key(|r| {
+        let created = r.get("created").and_then(Value::as_str).unwrap_or("").to_string();
+        std::cmp::Reverse(if by_created && !created.is_empty() { created } else { updated_of(r) })
+    });
     let offset = if offset.is_nan() { 0 } else { offset.max(0.0) as usize };
     let limit = if limit.is_nan() || limit == 0.0 { 50.0 } else { limit }.clamp(1.0, 200.0) as usize;
     let total = all.len();
@@ -199,7 +231,14 @@ pub fn task_info(st: &dyn Store, id: &str) -> Option<Map<String, Value>> {
             .map(|(m, _, _)| m["id"].clone())
             .collect();
         let (meta, body) = parse_doc(&f.text);
-        let (request, runs) = parse_task_body(meta.get("title").map(String::as_str), &body);
+        let (request, mut runs) = parse_task_body(meta.get("title").map(String::as_str), &body);
+        // a finished task of this agent has a `## Result`, not a `## Run`: show it as the run it was
+        if runs.is_empty() {
+            if let Some(summary) = last_summary(&f.text) {
+                let get = |k: &str| meta.get(k).cloned().unwrap_or_default();
+                runs.push(json!({ "ts": get("finished"), "host": get("claimed_by"), "cli": "copilot", "status": if s == "done" { "done" } else { s }, "summary": summary }));
+            }
+        }
         let mut o = history_row(&f, s);
         o.insert("request".into(), request.into());
         o.insert("runs".into(), runs.into());
@@ -452,6 +491,27 @@ mod tests {
     }
 
     #[test]
+    fn history_filters_sorts_and_summarises() {
+        let task = |id: &str, extra: &str, body: &str| format!("---\nid: {id}\ntitle: t {id}\n{extra}---\n{body}");
+        let st = Mem(vec![
+            f("tasks/done/T-0001.md", &task("T-0001", "created: 2026-11-03\nfinished: 2026-11-10T10:00:00Z\n", "ask\n\n---\n\n## Result\n\nShipped the fix.\nMore.\n")),
+            f("tasks/done/T-0002.md", &task("T-0002", "created: 2026-11-05\nfinished: 2026-11-06T10:00:00Z\n", "ask\n\n## Run 2026-11-06T10:00:00Z · h · claude\n**done** — old format")),
+            f("tasks/inbox/T-0003.md", &task("T-0003", "created: 2026-11-04\n", "ask")),
+        ]);
+        let ids = |v: Value| v["tasks"].as_array().unwrap().iter().map(|t| t["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(ids(task_history(&st, "", f64::NAN, f64::NAN, "done", "")), ["T-0001", "T-0002"], "by last change");
+        assert_eq!(ids(task_history(&st, "", f64::NAN, f64::NAN, "done", "created")), ["T-0002", "T-0001"], "by creation");
+        assert_eq!(ids(task_history(&st, "", f64::NAN, f64::NAN, "waiting", "")), ["T-0003"]);
+        assert_eq!(task_history(&st, "", f64::NAN, f64::NAN, "", "")["total"], 3);
+        let h = task_history(&st, "T-0001", f64::NAN, f64::NAN, "", "");
+        assert_eq!(h["tasks"][0]["summary"], "Shipped the fix.");
+        assert_eq!(task_history(&st, "T-0002", f64::NAN, f64::NAN, "", "")["tasks"][0]["summary"], "old format");
+        // the task page shows a finished task's result as its run
+        let info = task_info(&st, "T-0001").unwrap();
+        assert_eq!(info["runs"][0]["summary"], "Shipped the fix.");
+    }
+
+    #[test]
     fn doc() {
         let (m, b) = parse_doc("---\nid: T-0001\ntitle: a: b\n---\nbody\n");
         assert_eq!((m["id"].as_str(), m["title"].as_str(), b.as_str()), ("T-0001", "a: b", "body\n"));
@@ -497,7 +557,7 @@ mod tests {
             f("decisions/open/D-0001.md", "---\nid: D-0001\nquestion: Which?\ntask: T-0001\ncreated: 2026-11-22T00:00:00.000Z\n---\n"),
             f("channels/rel.md", "---\nname: Release\n---\nShip it\n"),
         ]);
-        let h = task_history(&st, "", f64::NAN, f64::NAN);
+        let h = task_history(&st, "", f64::NAN, f64::NAN, "", "");
         assert_eq!(h["total"], 2, "unapproved routine copies are not history: {h}");
         assert_eq!(h["tasks"][1]["state"], "cancelled");
         let info = task_info(&st, "T-0001").unwrap();

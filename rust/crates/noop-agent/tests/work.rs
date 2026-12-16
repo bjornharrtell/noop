@@ -460,3 +460,43 @@ async fn a_run_asks_the_owner_with_buttons_and_the_next_time_uses_the_answer() {
     assert_eq!(events().await.iter().filter(|e| e["kind"] == "decision").count(), 1, "the owner was not asked twice");
     std::fs::remove_dir_all(h).ok();
 }
+
+struct Follows;
+impl Agent for Follows {
+    fn run<'a>(&'a self, _p: &'a str, _c: &'a Path) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+        Box::pin(async { Ok("Done.\n\n```followups\n[{\"title\":\"Check it again\",\"details\":\"later\"}]\n```".to_string()) })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn follow_ups_stop_at_the_depth_limit_and_say_so() {
+    let base = server().await;
+    let h = home("depth");
+    let a = Ctx::new(&base, "k", &h);
+    std::fs::write(a.mirror().join("config.toml"), "[autonomy]\nlevel = \"autonomous\"\n[fleet]\nmax_followup_depth = 1\n").unwrap();
+    task(&a, "T-0001", "start", "high");
+    noop_agent::commit(&a, "plan").await.unwrap();
+
+    work::work_once(&a, "host-a", &Follows).await.unwrap().unwrap();
+    let child = work::read_doc(&a.mirror().join("tasks/inbox/T-0002.md")).expect("one generation is allowed");
+    assert_eq!(child.meta.get("depth").map(String::as_str), Some("1"));
+
+    work::work_once(&a, "host-a", &Follows).await.unwrap().unwrap();
+    assert!(!a.mirror().join("tasks/inbox/T-0003.md").exists(), "the next generation is not created");
+    let done = std::fs::read_to_string(a.mirror().join("tasks/done/T-0002.md")).unwrap();
+    assert!(done.contains("Followups not created") && done.contains("Check it again"), "{done}");
+    std::fs::remove_dir_all(h).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_machine_with_no_workers_takes_no_task() {
+    let base = server().await;
+    let h = home("noworkers");
+    let a = Ctx::new(&base, "k", &h);
+    std::fs::write(a.mirror().join("config.toml"), "[host]\nmax_parallel = 0\n").unwrap();
+    task(&a, "T-0001", "start", "high");
+    noop_agent::commit(&a, "plan").await.unwrap();
+    assert!(work::work_once(&a, "host-a", &Fake).await.unwrap().is_none());
+    assert!(a.mirror().join("tasks/inbox/T-0001.md").is_file());
+    std::fs::remove_dir_all(h).ok();
+}

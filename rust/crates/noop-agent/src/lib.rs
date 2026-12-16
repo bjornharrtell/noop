@@ -33,7 +33,6 @@ pub mod context;
 pub mod seed;
 pub mod resources;
 pub mod followup;
-pub mod insights;
 pub mod machine;
 pub mod attachments;
 pub mod remote_update;

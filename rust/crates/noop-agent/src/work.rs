@@ -224,6 +224,9 @@ pub struct Done {
 /// One round: claim the next task, run the agent on it, record the outcome. `Ok(None)` means nothing was waiting.
 pub async fn work_once(ctx: &Ctx, host: &str, agent: &dyn Agent) -> Result<Option<Done>, String> {
     crate::pull(ctx).await?;
+    if crate::machine::worker_disabled(ctx) {
+        return Ok(None);
+    }
     // a task pinned to another machine, or needing what this one lacks, is left for a machine that fits
     let caps = crate::machine::caps(ctx, host);
     let mine = |p: &PathBuf| {
@@ -251,6 +254,10 @@ pub async fn work_once(ctx: &Ctx, host: &str, agent: &dyn Agent) -> Result<Optio
     );
     prompt.push_str("\n\n");
     prompt.push_str(crate::decisions::PROMPT_NOTE);
+    if crate::proposals::at_followup_limit(ctx, &doc.meta) {
+        prompt.push_str("\n\n");
+        prompt.push_str(crate::proposals::LIMIT_NOTE);
+    }
     // a repo task runs in its own worktree, never in the owner's checkout
     let repo = doc.meta.get("repo").cloned();
     let (c2, id2, repo2) = (ctx.clone(), id.clone(), repo.clone());
@@ -359,9 +366,16 @@ pub async fn work_once(ctx: &Ctx, host: &str, agent: &dyn Agent) -> Result<Optio
 
     // work the run found but was not asked for: proposed to the owner (or queued, by the autonomy level)
     let followups = crate::proposals::parse_followups(&result);
-    let result = crate::proposals::strip_followups(&result);
-    if !followups.is_empty() {
-        let ids = crate::proposals::file_followups(ctx, &id, &followups)?;
+    let mut result = crate::proposals::strip_followups(&result);
+    let at_limit = crate::proposals::at_followup_limit(ctx, &doc.meta);
+    if !followups.is_empty() && at_limit {
+        // not dropped silently: the journal and the task say what was left
+        let titles: Vec<&str> = followups.iter().take(5).map(|(t, _)| t.as_str()).collect();
+        journal(ctx, host, &format!("⚠ {id}: {} followups not created (follow-up depth limit reached): {}", followups.len(), titles.join("; ")));
+        let record: String = followups.iter().map(|(t, d)| format!("- {t}{}\n", if d.is_empty() { String::new() } else { format!(": {d}") })).collect();
+        result = format!("{}\n\n### Followups not created (follow-up depth limit reached)\n{record}", result.trim_end());
+    } else if !followups.is_empty() {
+        let ids = crate::proposals::file_followups(ctx, &id, crate::proposals::depth_of(&doc.meta), &followups)?;
         let how = if crate::proposals::followups_need_approval(ctx) { "proposed" } else { "queued" };
         journal(ctx, host, &format!("↳ {id} {how} follow-ups {}", ids.join(", ")));
     }

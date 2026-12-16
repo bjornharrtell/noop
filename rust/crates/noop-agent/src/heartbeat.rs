@@ -139,6 +139,7 @@ pub fn status(ctx: &Ctx, host: &str, busy: usize) -> serde_json::Value {
         "hosts": [{
             "host": host,
             "caps": crate::machine::caps(ctx, host),
+            "worker_disabled": crate::machine::worker_disabled(ctx).then_some(true),
             "os": crate::machine::os(),
             "arch": crate::machine::arch(),
             "clis": ["copilot"],
@@ -230,9 +231,7 @@ pub fn settings_view(ctx: &Ctx) -> serde_json::Value {
 /// Send it. The answer carries the owner's pending "update all machines" request, if there is one. Errors are returned
 /// so the caller can journal them; the loop keeps going either way.
 pub async fn push(ctx: &Ctx, host: &str, busy: usize) -> Result<Option<String>, String> {
-    let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
-    let insights = crate::insights::compute(ctx, now_ms, &crate::work::today());
-    let body = json!({ "status": status(ctx, host, busy), "settings": settings_view(ctx), "insights": insights });
+    let body = json!({ "status": status(ctx, host, busy), "settings": settings_view(ctx) });
     let (code, answer) = ctx.call("PUT", "/api/host/state", Some(body)).await?;
     if code == 200 {
         Ok(answer.get("update").and_then(|v| v.as_str()).map(String::from))

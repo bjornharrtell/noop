@@ -60,9 +60,33 @@ pub fn strip_followups(answer: &str) -> String {
     }
 }
 
-/// File follow-ups of task `parent`: proposed, or straight into the inbox when the autonomy level allows.
-/// Returns the new task ids.
-pub fn file_followups(ctx: &Ctx, parent: &str, items: &[(String, String)]) -> Result<Vec<String>, String> {
+/// `[fleet] max_followup_depth` (4): how many generations of follow-ups a task may start.
+pub fn max_followup_depth(ctx: &Ctx) -> u32 {
+    std::fs::read_to_string(ctx.mirror().join("config.toml"))
+        .ok()
+        .and_then(|t| t.parse::<toml::Value>().ok())
+        .and_then(|d| d.get("fleet")?.get("max_followup_depth")?.as_integer())
+        .map(|n| n.clamp(0, 50) as u32)
+        .unwrap_or(4)
+}
+
+/// A task's generation: 0 for the owner's own, one more for each follow-up of a follow-up.
+pub fn depth_of(meta: &BTreeMap<String, String>) -> u32 {
+    meta.get("depth").and_then(|d| d.parse().ok()).unwrap_or(0)
+}
+
+/// Would a follow-up of this task be one generation too deep? Then none is created.
+pub fn at_followup_limit(ctx: &Ctx, meta: &BTreeMap<String, String>) -> bool {
+    depth_of(meta) + 1 > max_followup_depth(ctx)
+}
+
+/// Said to a run at the limit, so it does not report work as handed off that will not be.
+pub const LIMIT_NOTE: &str = "This task is at the fleet's follow-up depth limit: followups you return are not created. Finish the work in \
+this run, and name anything left that needs its own task in your answer instead of returning it as a followup. Never say that a follow-up task was created.";
+
+/// File follow-ups of task `parent` (itself `depth` generations deep): proposed, or straight into the inbox when the
+/// autonomy level allows. Returns the new task ids.
+pub fn file_followups(ctx: &Ctx, parent: &str, depth: u32, items: &[(String, String)]) -> Result<Vec<String>, String> {
     let gated = followups_need_approval(ctx);
     let mut ids = Vec::new();
     for (title, details) in items {
@@ -74,6 +98,7 @@ pub fn file_followups(ctx: &Ctx, parent: &str, items: &[(String, String)]) -> Re
         meta.insert("agent".to_string(), "lead".to_string());
         meta.insert("source".to_string(), format!("followup:{parent}"));
         meta.insert("created".to_string(), chrono_like_now());
+        meta.insert("depth".to_string(), (depth + 1).to_string());
         let body = format!("> {}\n\nProposed by the run of {parent}.\n", if details.is_empty() { title } else { details });
         let folder = if gated { "proposed" } else { "inbox" };
         write_doc(&ctx.mirror().join(format!("tasks/{folder}/{id}.md")), &meta, &body)?;
@@ -346,7 +371,7 @@ mod tests {
     #[test]
     fn a_batch_is_proposed_and_resolved() {
         let c = ctx("batch");
-        let ids = file_followups(&c, "T-0001", &[("Add a CI cache".into(), "slow".into()), ("Bump deps".into(), String::new())]).unwrap();
+        let ids = file_followups(&c, "T-0001", 0, &[("Add a CI cache".into(), "slow".into()), ("Bump deps".into(), String::new())]).unwrap();
         assert_eq!(ids, vec!["T-0001".to_string(), "T-0002".to_string()]);
         assert!(c.mirror().join(format!("tasks/proposed/{}.md", ids[0])).is_file());
         let now = crate::supervisor::parse_stamp(&chrono_like_now()).unwrap();
