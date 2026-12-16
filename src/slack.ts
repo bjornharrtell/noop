@@ -227,7 +227,7 @@ If \`noop slack reply\` refuses, do not work around it: put the thread on a card
 }
 
 // ------------------------------------------------------------------ the code gate for replies
-const COMMIT_RE = new RegExp([
+export const COMMIT_RE = new RegExp([
   // agreeing, promising or deciding for the owner
   "同意", "答应", "批准", "没问题", "可以的", "我会", "保证", "承诺", "我来", "安排", "定了",
   "\\bI(?:'ll| will)\\b", "\\bwe(?:'ll| will)\\b", "\\bapprov", "\\bagree", "\\bpromise", "\\bcommit to\\b", "\\bsounds good\\b", "\\bdeal\\b",

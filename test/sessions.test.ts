@@ -44,6 +44,22 @@ test("redact: credentials in headers and URLs", () => {
   expect(redact("postgres://admin:" + body(12) + "@db.example.com/x")).not.toContain(body(12));
 });
 
+test("ownerText: a pasted CLI login URL drops its challenge", () => {
+  const challenge = body(12) + "-" + body(11);
+  const text = `Open this URL to log in:\n\n    https://auth.example.test/login?cli=${challenge}\n\n    Copy this code on the sign-in page:\n\n把登录提示写清楚`;
+  expect(ownerText(text)).toBe(text.replace(challenge, "[REDACTED]"));
+  expect(redact(`[Sign in](https://auth.example.test/login?lang=zh&cli=${challenge}&flow=manual)`)).toBe(
+    "[Sign in](https://auth.example.test/login?lang=zh&cli=[REDACTED]&flow=manual)",
+  );
+  expect(redact(`Open **https://[::1]:8443/login?next=/docs?cli=install&cli=${challenge}**. Then sign in.`)).toBe(
+    "Open **https://[::1]:8443/login?next=/docs?cli=install&cli=[REDACTED]**. Then sign in.",
+  );
+  expect(redact(`Open https://auth.example.test/login?cli=${challenge}. Then sign in.`)).toBe(
+    "Open https://auth.example.test/login?cli=[REDACTED]. Then sign in.",
+  );
+  expect(redact("https://docs.example.test/guide?cli=install")).toBe("https://docs.example.test/guide?cli=install");
+});
+
 test("redact: ordinary text is left alone", () => {
   for (const s of ["see the FAQ.md section", "AQ. is short", "AWS regions", "https://github.com/o/r/pull/1", "AIza is a prefix"]) expect(redact(s)).toBe(s);
 });

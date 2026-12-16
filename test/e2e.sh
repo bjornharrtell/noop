@@ -88,6 +88,12 @@ SPL=$(hub add "SPLIT big job" | tail -1)
 tick_until "grep -qs 'Results from delegated subtasks' tasks/done/$SPL.md"
 grep -q "Results from delegated subtasks" tasks/done/$SPL.md
 ! grep -l "parent: $SPL" tasks/proposed/*.md 2>/dev/null
+# a result at the follow-up depth limit: its followup is not created, and the journal and the task file say so
+DT=$(bun -e "import {newTask} from '$SRC/src/core.ts'; console.log(newTask('plain at the limit','x',{agent:'reviewer',extra:{depth:'4'}}))")
+tick_until "test -f tasks/done/$DT.md"
+grep -q "⚠ $DT.*followups.*child task" journal/*.md
+grep -q "Followups not created" tasks/done/$DT.md
+grep -qs "source: followup:$DT" tasks/*/*.md && { echo "FAIL: a followup was created past the depth limit"; exit 1; }
 # a second host joins and mirrors the same data
 NOOP_HOME="$W/w2" HUB_DATA="$W/w2/data" HUB_HOST=w2 bun "$SRC/src/cli.ts" init --worker http://unused --token x >/dev/null
 cmp tasks/done/T-0001.md "$W/w2/data/tasks/done/T-0001.md"

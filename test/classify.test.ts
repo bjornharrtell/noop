@@ -101,3 +101,17 @@ test("a network Anthropic refuses is neither a login nor a quota problem", () =>
   expect(failureKind("agent returned no result block", gw)).toBe("gateway");
   expect(failureKind("agent returned no result block", "API Error: 529 overloaded")).toBe("tooling"); // quota wall: handled by failover
 });
+
+test("a ChatGPT web-page 403 is the network, not the medic", () => {
+  // Codex behind a VPN/proxy whose exit ChatGPT blocks: the gateway returns the block page as a failed turn.
+  // The run dies with no result block, so without this it was blamed on tooling and woke the medic.
+  const out = "ERROR: unexpected status 403 Forbidden: ChatGPT: a web page, not an API reply: “Unable to load site"
+    + " Please try again later. If you are using a VPN, try turning it off. Check the status page for inform…”"
+    + " (HTTP 403), url: http://127.0.0.1:3425/v1/responses";
+  expect(networkBlocked(out)).toBe(true);
+  expect(classify(out)).toBeNull();
+  expect(failureKind("agent returned no result block", out)).toBe("network");
+  // an ordinary 403 or an unrelated page mention is not a network refusal
+  expect(networkBlocked("unexpected status 403 Forbidden: forbidden")).toBe(false);
+  expect(networkBlocked("page says Unable to load site for our status check")).toBe(false);
+});

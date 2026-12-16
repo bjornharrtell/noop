@@ -228,6 +228,11 @@ export const hovered = (): ViewStyle => ({ backgroundColor: alpha(colors.text, 0
  * show the ring (a switch has none, a primary button's fill is the ring's own
  * tone) passes `strong`, and the halo takes the ring's color instead.
  */
+/**
+ * A text field's focus: its edge comes up in strength, with no ring around it (a ring reads too loud on a field; keyboard
+ * focus on buttons, switches and chips keeps `focusRing`).
+ */
+export const fieldFocus = (): ViewStyle => ({ borderColor: alpha(colors.text, isDark() ? 0.32 : 0.28) });
 export const focusRing = (offset = 0, strong = false): ViewStyle => ({
   borderColor: token("ring"),
   outlineStyle: "solid",

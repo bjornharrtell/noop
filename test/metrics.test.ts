@@ -1,7 +1,7 @@
 // Fleet metrics: `blocked/` holds tasks parked on the owner's decision, not agent failures.
 // Counting them as failures understates success and corrupts the numbers the architect uses to graduate an agent.
 import { afterAll, beforeEach, expect, test } from "bun:test";
-import { mkdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -57,6 +57,28 @@ test("a shorter task window preserves the roster's lifetime shadow scores", () =
   expect(week.shadow_judge_by_agent.reviewer).toMatchObject({ scored: 1, accuracy: 1 });
   expect(week.shadow_judge_by_agent.lead).toMatchObject({ scored: 0, accuracy: null });
   expect(week.shadow_judge_by_agent.helper).toMatchObject({ scored: 0, accuracy: null });
+});
+
+test("weekly and daily evolution receive their own metrics when a queued run starts", () => {
+  const path = P("fleet", "metrics.json");
+  M.computeMetrics(7);
+  const before = readFileSync(path, "utf8");
+  const older = at(10 * 24 * 60);
+  task("done", "T-0001", "reviewer", { started: older, finished: older });
+  task("done", "T-0002", "lead");
+
+  const weekly = M.evolutionMetrics("routine:evolve-deep")!;
+  expect(weekly.window_days).toBe(30);
+  expect(weekly.agents.reviewer.runs).toBe(1);
+  expect(weekly.agents.lead.runs).toBe(1);
+  expect(readFileSync(path, "utf8")).toBe(before);
+
+  const daily = M.evolutionMetrics("routine:evolve")!;
+  expect(daily.window_days).toBe(7);
+  expect(daily.agents.reviewer).toBeUndefined();
+  expect(daily.agents.lead.runs).toBe(1);
+  expect(JSON.parse(readFileSync(path, "utf8"))).toEqual(daily);
+  expect(M.evolutionMetrics("chat")).toBeUndefined();
 });
 
 test("archived menus closed by a refresh have the same execution metrics as menus parked in rejected", () => {

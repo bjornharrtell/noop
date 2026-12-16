@@ -3,26 +3,26 @@
   "packages": [
     {
       "name": "nsh-extra",
-      "version": "0.9.0",
+      "version": "0.10.0",
       "source": "crates.io",
-      "checksum": "sha256-8654c7f68c88179f5388ebea67bf52087a52ae310c8b8a8c5947f005e8de0a35",
-      "dir": "nsh-extra/0.9.0",
+      "checksum": "sha256-0f6cbbe929acd115514c2fec4fb2dc323f6346716444c2775683988fc0ef835d",
+      "dir": "nsh-extra/0.10.0",
       "module": "nsh-extra"
     },
     {
       "name": "nsh-icon",
-      "version": "0.2.4",
+      "version": "0.2.5",
       "source": "crates.io",
-      "checksum": "sha256-c00d480508e25545d1ca6bd0e629cf2a334479108089da7a28d8330ccc5d5b28",
-      "dir": "nsh-icon/0.2.4",
+      "checksum": "sha256-a432f0b1c3d327f27edc24ceef7cb7b7c964f1eea99ef06e311978ac7d2e81cf",
+      "dir": "nsh-icon/0.2.5",
       "module": "nsh-icon"
     },
     {
       "name": "nsh-icon-lucide",
-      "version": "0.2.4",
+      "version": "0.2.5",
       "source": "crates.io",
-      "checksum": "sha256-51a28cff789bb4f16dea5f4ba40a0c0be676553d32ec0bef54c0b8019f940846",
-      "dir": "nsh-icon-lucide/0.2.4",
+      "checksum": "sha256-a8ca069318be77d76a5a703c8bd88d9160d388a19266fb59dc42de152ff3e163",
+      "dir": "nsh-icon-lucide/0.2.5",
       "module": "nsh-icon-lucide/native",
       "exports": {
         "nsh-icon-lucide": "tsx/index.ts"

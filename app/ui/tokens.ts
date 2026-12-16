@@ -57,13 +57,25 @@ export const corner = {
   sheet: 24,
   /** A centered dialog (the settings editors). */
   dialog: 16,
-  field: 10,
-  control: 8,
+  /** A settings card: a group of rows on one surface. */
+  group: 14,
+  /** A menu's popup. */
+  popup: 10,
+  /** Controls stay tight: a field (an input, a number input, a search field), then a button, then an icon button. */
+  field: 7,
+  control: 6,
+  /** A sidebar or list row. */
   item: 8,
-  icon: 6,
-  badge: 5,
-  key: 4,
+  icon: 5,
+  badge: 4,
+  key: 3,
 } as const;
+
+/**
+ * The text of every control at the `md` size (a field, a number input, a search field, a button, a dropdown): one size
+ * on the desktops. Phones keep fields at 16 pt, under which iOS zooms a focused field.
+ */
+export const controlFont = touch ? 16 : font.sm;
 
 /** Spacing steps (points). */
 export const space = { xs: 4, sm: 6, md: 8, lg: 12, xl: 16, xxl: 24 } as const;
@@ -90,8 +102,8 @@ export const press = { control: 0.96, row: 0.985 } as const;
 
 /**
  * A floating surface, for the composer and the sidebar: Apple's Liquid Glass where it is drawn (iOS 26, macOS 26), a
- * blur elsewhere. Linux, Windows and Android before 12 draw no backdrop, so they stay opaque there, or what is behind would show
- * through the text on it.
+ * blur elsewhere (Windows included). Linux and Android before 12 draw no backdrop, so they stay opaque there, or what is
+ * behind would show through the text on it.
  */
 export const glass = (tint: string, cornerRadius: number): ViewStyle => ({
   borderRadius: cornerRadius,
@@ -99,10 +111,17 @@ export const glass = (tint: string, cornerRadius: number): ViewStyle => ({
   borderWidth: 1,
   borderColor: alpha(colors.text, 0.1),
   boxShadow: "0 8px 28px rgba(0,0,0,0.1)",
-  ...(platform.os === "linux" || platform.os === "windows" || (platform.os === "android" && Number(platform.version) < 31)
+  ...(platform.os === "linux" || (platform.os === "android" && Number(platform.version) < 31)
     ? { backgroundColor: tint }
     : { backgroundColor: alpha(tint, 0.55), glassEffect: "regular" as const, backdropFilter: "blur(20px)" }),
 });
+
+/**
+ * A card that lies on Windows' see-through window (a decision in the timeline, nothing scrolling under it): its fill
+ * thinned so the Acrylic shows through, as the pane it sits in does. No blur of its own: the material under it is
+ * already blurred. Elsewhere the fill as given.
+ */
+export const seeThrough = (fill: string): string => (platform.os === "windows" ? alpha(fill, 0.55) : fill);
 
 /** iOS 26 and later draw Liquid Glass; earlier iOS falls back to a blur. */
 export const iosGlass = platform.os === "ios" && Number.parseFloat(platform.version) >= 26;

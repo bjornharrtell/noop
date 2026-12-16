@@ -35,4 +35,25 @@ const USAGE_ROUTINE = {
   desc: "每周一汇总上周的使用情况（任务、PR、Agent 时长、决策、额度），和前一周对比，发到主会话",
 };
 
-export const BUILTIN_ROUTINES: Record<string, unknown>[] = [SECURITY_ROUTINE, USAGE_ROUTINE];
+/** Daily Discord digest (src/discord.ts): the spool since the last digest, for the owner. */
+const DIGEST_ROUTINE = {
+  name: "discord-digest",
+  every: "daily 10:00",
+  scheduler: "primary",
+  // only while the Discord watch is on (Settings → Discord); src/cli.ts skips it otherwise
+  only_if: "discord",
+  agent: "lead",
+  priority: "normal",
+  // the spool's size: unchanged since the last run (or Discord off) → no AI run
+  signal: "noop discord size",
+  desc: "每天 10:00 汇总 Discord 社区新消息：话题、反馈、未回答的问题、可能的 Bug 与需求，发到主会话",
+  prompt: `Daily Discord community digest. Run \`noop discord digest --mark\` once and work only from its output (messages since the last digest).
+Write for the owner, in Chinese, short:
+1. Topics people discussed (1 line each).
+2. Feedback and feature requests, each with a matching GitHub issue link if one exists (gh search issues in longbridge/nsh, longbridge/gpui-kit), else "no issue".
+3. Likely bugs, same format.
+4. Questions still unanswered (not marked "Noop answered"), with the channel and message id, and anything about roadmap, dates, business or people that only the owner should answer.
+Never repeat items from earlier digests (check the previous discord-digest task result). Do not reply on Discord from this task. If the output says there are no new messages, return done with "Discord: 今天没有新消息".`,
+};
+
+export const BUILTIN_ROUTINES: Record<string, unknown>[] = [SECURITY_ROUTINE, USAGE_ROUTINE, DIGEST_ROUTINE];

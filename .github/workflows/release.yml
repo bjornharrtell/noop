@@ -30,8 +30,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # The NSH release Noop is packaged with: the repository variable NSH_VERSION (`v0.9.0`, `nightly`, or a commit to
-  # build from source), so switching needs no commit: `gh variable set NSH_VERSION -R huacnlee/noop -b v0.9.0`.
+  # The NSH release Noop is packaged with: the repository variable NSH_VERSION (`v0.10.0`, `nightly`, or a commit to
+  # build from source), so switching needs no commit: `gh variable set NSH_VERSION -R huacnlee/noop -b v0.10.0`.
   # A release tag reuses that release's prebuilt CLI and runtimes, so a release does not compile NSH.
   # Every job resolves it the same way, so all client runtimes and the OTA package share one commit.
   NSH_REF: ${{ vars.NSH_VERSION || 'nightly' }}
@@ -103,6 +103,8 @@ jobs:
             exit 0
           fi
           [ "$TARGET.$CHANNEL" != windows.store ] || args+=(--format msix)
+          # NSH 0.10 signs a macOS app only with --sign; ad hoc keeps the signature and the update archive.
+          [ "$TARGET" != macos ] || args+=(--sign -)
           nsh package --target "$TARGET" -o "$out" "${args[@]}"
           case "$TARGET" in
             linux) mv "$out/Noop.tar.gz" "assets/$ASSET"; mv "$out"/Noop-*.tar.gz assets/ ;;
@@ -171,7 +173,7 @@ jobs:
           out="$RUNNER_TEMP/out-x86_64"
           mkdir -p assets-intel
           # Name the processor: without --arch the CLI packages for the machine it runs on (arm64).
-          nsh package --target macos --arch x86_64 -o "$out" "${args[@]}"
+          nsh package --target macos --arch x86_64 --sign - -o "$out" "${args[@]}"
           ditto -c -k --keepParent "$out/Noop.app" assets-intel/noop-macos-x86_64.zip
           mv "$out"/Noop-*-macos-x86_64.tar.gz assets-intel/
           app="$RUNNER_TEMP/verify-x86_64/Noop.app"
@@ -206,10 +208,9 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
-      - uses: ./.github/actions/setup-nsh
+      - uses: native-shell/setup-nsh@v1
         with:
-          ref: ${{ env.NSH_REF }}
-          target: linux
+          version: ${{ env.NSH_REF }}
       - uses: actions/download-artifact@v4
         with:
           path: assets

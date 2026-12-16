@@ -44,6 +44,10 @@ test("a tick that holds queued tasks but starts none journals why, once per hour
     await tick(cfg, false);
     assert.equal((read().match(/none started|一个都没启动/g) ?? []).length, 2);
     assert.match(read(), /no queued task this host can run now|队列里没有本机现在能跑的任务/);
+    // A deliberately disabled worker has no stall to diagnose.
+    allow = 0;
+    await tick({ ...cfg, host: { max_parallel: 0 } }, false);
+    assert.equal((read().match(/none started|一个都没启动/g) ?? []).length, 2);
   `], { cwd: resolve(import.meta.dir, ".."), stdout: "pipe", stderr: "pipe", timeout: 90_000 });
   expect(proc.stderr.toString()).toBe("");
   expect(proc.exitCode).toBe(0);

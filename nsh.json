@@ -3,7 +3,7 @@
   "id": "dev.noop.app",
   "version": "1.0.1",
   "build": 1,
-  "minRuntime": "0.9.0",
+  "minRuntime": "0.10.0",
   "entry": "app/App.tsx",
   "features": [
     "websocket"
@@ -18,6 +18,9 @@
     }
   },
   "appearance": "system",
+  "window": {
+    "backdrop": "sidebar"
+  },
   "theme": "app/theme.json",
   "web": {
     "host": "./app/host.js"
@@ -52,6 +55,9 @@
     "notifications": true,
     "fs": {
       "read": [
+        "${homeDir}"
+      ],
+      "write": [
         "${homeDir}"
       ]
     },
@@ -109,7 +115,7 @@
   },
   "dependencies": {
     "nsh-extra": {
-      "version": "^0.9",
+      "version": "^0.10",
       "features": [
         "speech"
       ]

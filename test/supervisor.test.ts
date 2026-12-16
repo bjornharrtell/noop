@@ -220,6 +220,9 @@ test("refreshCardFace: a card that absorbed tasks states the full count, not the
   const plain = refreshCardFace(card, tasks, "ctx");
   expect(plain.body).toBe("ctx");
   expect(refreshCardFace({ id: "D-1", question: "q" }, tasks, body).question).toBe("q");
+  // a hand-written question longer than the cap survives the first heal; only a rewritten count is capped
+  const longQ = "这是一段由人写进卡片的很长的问题说明，用来确认首次刷新不会把它截断到六十个字符以内，因为它不是 supervisor 生成的。";
+  expect(refreshCardFace({ id: "D-1", question: longQ }, tasks, body).question).toBe(longQ);
 });
 
 test("supervise(): a card that absorbs a new stall rewrites its face to the full task count", () => {
@@ -304,6 +307,69 @@ test("closeDecision on a supervisor card never sets gate_override", () => {
     expect(m.gate_override).toBeUndefined();
   }
 });
+
+for (const [action, resolve] of [
+  ["answering", (id: string) => closeDecision(id, "A", "owner(chat)")],
+  ["ignoring", (id: string) => ignoreDecision(id, "owner(chat)")],
+] as const) {
+  test(`${action} a supervisor card coalesces identical scheduled waits`, () => {
+    const card = "D-9600";
+    const base = {
+      source: "routine:observe", agent: "observer", host: "any", wait_kind: "human",
+      waiting_on: "decisions/open/D-9000.md", wait_check: "test -f decisions/closed/D-9000.md", decision: card,
+      finished: "2026-01-15T12:00:00Z", claimed_by: "host", cli_used: "cli",
+    };
+    const transcript = "Observe current state.\n\n```md\n\n## Run 2026-01-12T12:00:00Z · host · cli\n**waiting** — Example\n```\n";
+    const fixtures = [
+      { id: "T-9601", created: "2026-01-01", extra: {}, spec: "Observe current state." },
+      { id: "T-9602", created: "2026-01-02", extra: {}, spec: "Observe current state." },
+      { id: "T-9603", created: "2026-01-03", extra: {}, spec: "Observe current state." },
+      { id: "T-9604", created: "2026-01-04", extra: { wait_check: "test -f changed" }, spec: "Observe current state." },
+      { id: "T-9605", created: "2026-01-05", extra: { source: "owner" }, spec: "Observe current state." },
+      { id: "T-9606", created: "2026-01-06", extra: {}, spec: "Observe only one service." },
+      { id: "T-9607", created: "2026-01-07", extra: {}, spec: transcript + "Use staging." },
+      { id: "T-9608", created: "2026-01-08", extra: {}, spec: transcript + "Use production." },
+      { id: "T-9609", created: "2026-01-09", extra: {}, spec: "Observe current state." },
+      { id: "T-9610", created: "2026-01-10", extra: {}, spec: "Observe current state.\n\n## Run 2026-01-13T12:00:00Z · host · cli\n**failed** — Earlier attempt" },
+      { id: "T-9611", created: "2026-01-11", extra: { claimed_by: "other-host" }, spec: "Observe current state." },
+    ];
+    const ids = fixtures.map(({ id }) => id);
+    const cardPath = (state: string) => P("decisions", state, `${card}.md`);
+    const taskPath = (state: string, id: string) => P("tasks", state, `${id}.md`);
+    try {
+      writeDoc(cardPath("open"), {
+        id: card, task: "T-9602", tasks: ids.join(","), supervisor_cause: "slow:test", question: "Continue?",
+      }, "context");
+      for (const { id, created, extra, spec } of fixtures)
+        writeDoc(taskPath("blocked", id), { ...base, ...extra, id, created },
+          `${spec}\n\n## Run 2026-01-15T12:00:00Z · ${extra.claimed_by ?? "host"} · cli\n**waiting** — Evidence from ${id}`);
+      mkdirSync(cardPath("closed"));
+      expect(() => resolve(card)).toThrow();
+      expect(existsSync(cardPath("open"))).toBe(true);
+      expect(ids.every(id => existsSync(taskPath("blocked", id)))).toBe(true);
+      rmSync(cardPath("closed"), { recursive: true });
+
+      mkdirSync(taskPath("rejected", "T-9609"), { recursive: true });
+      expect(resolve(card)).toBe(true);
+      expect(existsSync(cardPath("open"))).toBe(false);
+      for (const id of ["T-9601", "T-9603"]) {
+        expect(existsSync(taskPath("inbox", id))).toBe(false);
+        const { meta, body } = readDoc(taskPath("rejected", id));
+        expect(meta.approval).toBe("superseded:T-9602");
+        expect(body).toContain(`Evidence from ${id}`);
+      }
+      for (const id of ["T-9602", "T-9604", "T-9605", "T-9606", "T-9607", "T-9608", "T-9609", "T-9610", "T-9611"]) {
+        const { meta } = readDoc(taskPath("inbox", id));
+        expect(meta.resumes).toBe(card);
+        expect(meta.gate_override).toBeUndefined();
+      }
+      expect(readDoc(cardPath("closed")).meta.tasks).toBe(ids.join(","));
+    } finally {
+      for (const id of ids) for (const state of ["blocked", "rejected", "inbox"]) rmSync(taskPath(state, id), { recursive: true, force: true });
+      for (const state of ["open", "closed"]) rmSync(cardPath(state), { recursive: true, force: true });
+    }
+  });
+}
 
 test("dated follow-ups are exempt; a delegated parent on a retired host is re-pinned; young same-platform tasks join the card", () => {
   expect(classify(task({ id: "T-1", wakes: "9", wait_check: "test $(date +%Y%m%d) -lt 20261114" }), ctx())).toBeNull();

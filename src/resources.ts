@@ -89,6 +89,7 @@ export function sample(cfg: Cfg): Stats {
 /** How many agents may run concurrently right now. */
 export function allowedParallel(s: Stats, cfg: Cfg, running: number): number {
   const max = cfg.host?.max_parallel ?? Math.max(2, Math.floor(s.cores / 3));
+  if (max <= 0) return 0; // explicitly disabled (e.g. a coordinator-only primary)
   const r = cfg.resources ?? {};
   // Judge headroom by CPU actually spent, not by loadavg: on macOS loadavg counts every runnable thread of every
   // GUI app, so a Mac at two thirds idle reads 2-4x its core count and used to pin the fleet to one agent forever.

@@ -40,6 +40,15 @@ test("allowedParallel still stops on low memory/disk and falls back to cores/3",
   expect(allowedParallel(s, {} as any, 0)).toBe(2); // max(2, floor(8/3))
 });
 
+test("allowedParallel honours max_parallel = 0 even under high CPU pressure", () => {
+  const s = { cores: 2, load1: 0.2, loadRatio: 0.1, cpuBusyPct: 10, memFreePct: 70, diskFreeGB: 20, diskFreePct: 50 };
+  const cfg = { host: { max_parallel: 0 } } as any;
+  expect(allowedParallel(s, cfg, 0)).toBe(0);
+  expect(allowedParallel({ ...s, cpuBusyPct: 80 }, cfg, 0)).toBe(0);
+  expect(allowedParallel({ ...s, cpuBusyPct: 95 }, cfg, 0)).toBe(0);
+  expect(allowedParallel({ ...s, cpuBusyPct: 95 }, { host: { max_parallel: -1 } } as any, 0)).toBe(0);
+});
+
 test("canRunHeavy reads the same pressure signal", () => {
   const s = { cores: 8, load1: 12, loadRatio: 1.5, cpuBusyPct: 33, memFreePct: 40, diskFreeGB: 100, diskFreePct: 30 };
   const cfg = { resources: { heavy_max_load: 0.5 } } as any;

@@ -24,7 +24,7 @@ export function SettingsGroup(props: { title: string; hint?: string; aside?: JSX
           {props.aside}
         </View>
       ) : props.title ? title() : null}
-      <View style={{ borderRadius: corner.field + 4, borderCurve: "continuous", backgroundColor: cardFill(), overflow: "hidden" }}>{props.children}</View>
+      <View style={{ borderRadius: corner.group, borderCurve: "continuous", backgroundColor: cardFill(), overflow: "hidden" }}>{props.children}</View>
       {props.hint ? <Text style={{ paddingHorizontal: 4, fontSize: 12.5, lineHeight: 18, color: colors.muted }}>{props.hint}</Text> : null}
     </View>
   );

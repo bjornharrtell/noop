@@ -214,8 +214,17 @@ export async function forceToUpstream(dir: string, switchTo: string | null, targ
   }
   const branch = (await g("rev-parse", "--abbrev-ref", "HEAD")).stdout.toString().trim();
   if (switchTo && branch !== switchTo) {
-    if ((await g("cherry", target, "HEAD")).stdout.toString().split("\n").some((l) => l.startsWith("+")))
+    if (branch === "HEAD") {
+      if ((await g("merge-base", "--is-ancestor", "HEAD", target)).exitCode !== 0) {
+        const keep = `noop/local-${(await g("rev-parse", "--short=7", "HEAD")).stdout.toString().trim()}`;
+        const existing = (await g("rev-parse", "--verify", "-q", `refs/heads/${keep}`)).stdout.toString().trim();
+        if (existing !== head && (await g("branch", keep, "HEAD")).exitCode !== 0)
+          return { ok: false, note: notes.join("; "), from: head, error: `could not save detached HEAD on ${keep}` };
+        notes.push(`kept detached commits on branch ${keep}`);
+      }
+    } else if ((await g("cherry", target, "HEAD")).stdout.toString().split("\n").some((l) => l.startsWith("+"))) {
       notes.push(`left branch ${branch} with commits not on ${target}`);
+    }
     const sw = await g("checkout", "-f", "-q", switchTo);
     if (sw.exitCode !== 0) return { ok: false, note: notes.join("; "), from: head, error: (sw.stderr.toString() || sw.stdout.toString()).trim().slice(-300) };
   }

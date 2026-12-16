@@ -14,15 +14,16 @@ export const attachmentName = (url: string) => {
   const last = decodeURIComponent(url.replace(/[?#].*$/, "").split("/").pop() || "");
   return last.replace(/^(\d{10,}-)+/, "") || last;
 };
-/** How far back the reader's file switcher reaches. */
+/** The default reach of `recentDocs`, in days. */
 export const RECENT_DOC_DAYS = 7;
 /**
- * The Markdown reports attached to `events` in the last `RECENT_DOC_DAYS` days, newest first, each file once: the list
- * the reader switches between. A file uploaded again (a report rewritten after its first post) gets a new storage
- * timestamp, so files are told apart by their display name and only the newest upload is listed.
+ * The Markdown reports attached to `events` in the last `days` days (every one with `Infinity`), newest first, each
+ * file once. A file uploaded again (a report rewritten after its first post) gets a new storage timestamp, so files
+ * are told apart by their display name within one conversation (a task, a channel or the main chat) and only the
+ * newest upload is listed; two tasks' `report.md` both list.
  */
-export function recentDocs(events: { ts: string; attachments?: string[] }[], now = Date.now()): { path: string; name: string; ts: string }[] {
-  const since = new Date(now - RECENT_DOC_DAYS * 86_400_000).toISOString();
+export function recentDocs(events: { ts: string; attachments?: string[]; ref?: string; channel?: string }[], now = Date.now(), days = RECENT_DOC_DAYS): { path: string; name: string; ts: string }[] {
+  const since = Number.isFinite(days) ? new Date(now - days * 86_400_000).toISOString() : "";
   const seen = new Set<string>();
   const out: { path: string; name: string; ts: string }[] = [];
   for (let i = events.length - 1; i >= 0; i--) {
@@ -30,8 +31,9 @@ export function recentDocs(events: { ts: string; attachments?: string[] }[], now
     if (e.ts < since) break;
     for (const path of [...(e.attachments ?? [])].reverse()) {
       const name = attachmentName(path);
-      if (!isDoc(path) || seen.has(name)) continue;
-      seen.add(name);
+      const key = `${e.ref ?? ""}|${e.channel ?? ""}|${name}`;
+      if (!isDoc(path) || seen.has(key)) continue;
+      seen.add(key);
       out.push({ path, name, ts: e.ts });
     }
   }

@@ -5,7 +5,7 @@ import {
 } from "./core";
 import { notify } from "./notify";
 import { ask, type Result } from "./runner";
-import { judgeMayDecide } from "./autonomy";
+import { judgeMayDecide, retireParkedCopy } from "./autonomy";
 import { isMergeCard, mergeHeadline } from "./waits";
 
 /** A refreshed next-steps menu replaces the older unanswered one: the old card no longer says what the fleet
@@ -148,17 +148,65 @@ export function chosenOptions(options: string | undefined, answer: string): stri
 /** Tasks a card resumes: a supervisor card covers several tasks that share one cause. */
 const cardTasks = (meta: Record<string, string>) => (meta.tasks || meta.task || "").split(",").filter(Boolean);
 
+function duplicateSupervisorWaits(card: Record<string, string>) {
+  const duplicates = new Map<string, string>();
+  if (!card.supervisor_cause || !card.tasks) return duplicates;
+  const groups = new Map<string, { id: string; created: string }[]>();
+  for (const id of new Set(cardTasks(card))) {
+    const path = P("tasks", "blocked", `${id}.md`);
+    let doc: ReturnType<typeof readDoc>;
+    try { doc = readDoc(path); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw error;
+    }
+    const { meta, body } = doc;
+    if (meta.decision !== card.id || !meta.source?.startsWith("routine:") || meta.wait_kind !== "human" ||
+        !meta.waiting_on || meta.origin || meta.parent || meta.children || meta.kind ||
+        meta.approval || meta.resumes || meta.gate_override ||
+        !meta.finished || !meta.claimed_by || !meta.cli_used) continue;
+
+    const runHeader = `\n\n## Run ${meta.finished} · ${meta.claimed_by} · ${meta.cli_used}\n**waiting** — `;
+    const runStart = body.lastIndexOf(runHeader);
+    if (runStart < 0) continue;
+
+    const key = JSON.stringify([
+      meta.source, meta.agent, meta.host, meta.claimed_by, meta.requires || "", meta.prefer, meta.cli, meta.repo,
+      meta.waiting_on, meta.wait_check, meta.wait_check_base, body.slice(0, runStart).trim(),
+    ]);
+    const group = groups.get(key) ?? [];
+    group.push({ id, created: meta.created ?? "" });
+    groups.set(key, group);
+  }
+  for (const group of groups.values()) {
+    if (group.length < 2) continue;
+    const keep = group.find(({ id }) => id === card.task) ?? group.sort(
+      (a, b) => b.created.localeCompare(a.created) || b.id.localeCompare(a.id),
+    )[0];
+    for (const task of group) if (task !== keep) duplicates.set(task.id, keep.id);
+  }
+  return duplicates;
+}
+
+function retireDuplicateWait(path: string, keep: string | undefined): boolean {
+  if (!keep) return false;
+  try { retireParkedCopy(path, keep); return true; }
+  catch { return false; }
+}
+
 /** Close a decision and put its task back in the inbox with the answer appended. */
 export function closeDecision(id: string, answer: string, by: string, note = ""): boolean {
   const src = P("decisions", "open", `${id}.md`);
   if (!existsSync(src)) return false;
   const { meta, body } = readDoc(src);
+  const duplicates = duplicateSupervisorWaits(meta);
   writeDoc(P("decisions", "closed", `${id}.md`), { ...meta, answer, answered_by: by, answered: now(), ...learn(meta, answer, by) },
     `${body}\n## Answer (${by})\n${answer}\n${note}`);
   unlinkSync(src);
   for (const task of cardTasks(meta)) {
   const t = P("tasks", "blocked", `${task}.md`);
   if (existsSync(t)) {
+    if (retireDuplicateWait(t, duplicates.get(task))) continue;
     const { meta: tm, body: tb } = readDoc(t);
     // the owner answered the question the gate raised: unlock it for that run; the agent reads the answer and
     // only acts if the answer says so (no keyword matching on the owner's words). Supervisor cards never open a gate.
@@ -191,12 +239,14 @@ export function ignoreDecision(id: string, by: string): boolean {
   const src = P("decisions", "open", `${id}.md`);
   if (!existsSync(src)) return false;
   const { meta, body } = readDoc(src);
+  const duplicates = duplicateSupervisorWaits(meta);
   writeDoc(P("decisions", "closed", `${id}.md`), { ...meta, answer: IGNORE, answered_by: by, answered: now(), ignored: "yes" },
     `${body}\n## Answer (${by})\n${IGNORE}: the owner skipped this card without choosing. Not a rejection; the agent decides. Do not ask it again.\n`);
   unlinkSync(src);
   for (const task of cardTasks(meta)) {
   const t = P("tasks", "blocked", `${task}.md`);
   if (existsSync(t)) {
+    if (retireDuplicateWait(t, duplicates.get(task))) continue;
     const { meta: tm, body: tb } = readDoc(t);
     // no gate_override: skipping a card never authorises a gated action (merge, release, external message)
     writeDoc(P("tasks", "inbox", `${task}.md`), { ...tm, claimed_by: undefined, status: undefined, resumes: id },

@@ -68,7 +68,7 @@ export const sameWaitAgain = (meta: { resumed?: string; waiting_on?: string; wak
   meta.resumed === "yes" && (meta.waiting_on ?? "").trim() !== "" && (meta.waiting_on ?? "").trim() === (waitingOn ?? "").trim();
 
 /** Capabilities only a specific machine has: a followup that needs one is a check the fleet can still run elsewhere. */
-const VERIFY_CAP = /^(os:macos|os:windows|windows-vm|ios|android)$/;
+export const VERIFY_CAP = /^(os:macos|os:windows|windows-vm|ios|android)$/;
 
 /** An owner request that came back "done" with its own real-device check spawned as a followup (macOS window, iOS/Android,
  * Windows) is not finished for the owner yet: hold it like a delegation, so the owner gets one verified result after the

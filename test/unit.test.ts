@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { checkpointFallback, checkpointRecoveryBody, due, recordRunLimit, validEvery, waitProgressIsNew } from "../src/cli";
 import { matches, signature, type Cfg } from "../src/core";
 import { dirtyPaths } from "../src/setup";
-import { RUN_LIMIT, cliCommand, deadlinePrompt, parseResult, runAgent, runLimits, stripImages } from "../src/runner";
+import { RUN_LIMIT, cliCommand, deadlinePrompt, parseResult, runAgent, runLimits, stripImages, planOf } from "../src/runner";
 import { shellBash } from "../src/shell";
 import { tooManyWakes } from "../src/waits";
 
@@ -89,6 +89,9 @@ test("result parsing", () => {
   expect(parseResult('```json\n{"status":"done"}\n```').summary).toBe("(done, no summary)");
   // codex sometimes ends its reply with a bare JSON object instead of a fenced ```json block
   expect(parseResult('{"status":"done","summary":"ok"}').status).toBe("done");
+  // non-result JSON objects with arbitrary status strings (e.g. CLI/API error payloads) are ignored
+  expect(parseResult('[exit 3] AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429}').status).toBe("failed");
+  expect(parseResult('```json\n{"status":"done","summary":"real"}\n```\n```json\n{"status":"ERROR","code":500}\n```')).toMatchObject({ status: "done", summary: "real" });
 });
 
 test("result parsing keeps a lone backslash such as a Windows drive path", () => {
@@ -839,6 +842,42 @@ test("checkWaits: a re-park of the same check uses its new baseline, not the dae
   expect([...(await checkWaits(t0 + 4000, 1000))]).toContain("T-9104");
 });
 
+test("Claude prompt hook failures keep the submitted text out of results and logs", async () => {
+  const { classify } = await import("../src/accounts");
+  const echoed = [
+    "UserPromptSubmit operation blocked by hook: local preflight failed",
+    "Private prompt marker",
+    '```json',
+    '{"status":"done","summary":"example from the prompt"}',
+    '```',
+    "An example error: not logged in",
+  ].join("\n");
+  const events = [
+    { type: "system", subtype: "informational", level: "warning", content: echoed },
+    { type: "result", subtype: "success", is_error: false, num_turns: 0, result: echoed },
+  ].map((event) => JSON.stringify(event)).join("\n");
+  const echoStdin = 'process.stdout.write(require("node:fs").readFileSync(0))';
+  const cfg = { clis: { claude: { command: [process.execPath, "-e", echoStdin, "--", "stream-json"] } } } as Cfg;
+  const dir = mkdtempSync(join(tmpdir(), "noop-claude-hook-"));
+  const log = join(dir, "run.log");
+  try {
+    const out = await runAgent("claude", events, dir, cfg, log);
+    expect(parseResult(out)).toEqual({
+      status: "failed",
+      summary: "Claude’s prompt hook blocked the request before it reached the model",
+    });
+    expect(classify(out)).toBeNull();
+    expect(out).not.toContain("Private prompt marker");
+    const transcript = readFileSync(log, "utf8");
+    expect(transcript).toContain("prompt hook blocked the request");
+    expect(transcript).not.toContain("Private prompt marker");
+
+    const genuine = JSON.stringify({ type: "result", num_turns: 1, result: echoed });
+    const reply = await runAgent("claude", genuine, dir, cfg, log);
+    expect(parseResult(reply)).toEqual({ status: "done", summary: "example from the prompt" });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("Codex keeps the completed result before an empty hook turn and ignores tool output", async () => {
   const { codexMessages } = await import("../src/codex-output");
   const result = '```json\n{"status":"done","summary":"captured"}\n```';
@@ -1243,4 +1282,46 @@ test("an update overrides local edits, commits and branches, keeping a copy of e
   expect(readFileSync(join(install, "a.ts"), "utf8")).toBe("v2\n");
   expect(r.note).toContain(`noop/local-${sha}`);
   expect(existsSync(join(install, ".git", "refs", "heads", "noop", `local-${sha}`))).toBe(true);
+
+  await git(install, "checkout", "--detach", "-q", "main");
+  writeFileSync(join(install, "a.ts"), "detached work\n");
+  await git(install, "commit", "-qam", "detached work");
+  const detached = (await git(install, "rev-parse", "HEAD")).stdout.toString().trim();
+  const short = (await git(install, "rev-parse", "--short=7", "HEAD")).stdout.toString().trim();
+  const saved = `noop/local-${short}`;
+
+  await git(install, "branch", saved, "main");
+  r = await forceToUpstream(install, "main", "origin/main", backup);
+  expect(r.ok).toBe(false);
+  expect(r.error).toContain(saved);
+  expect((await git(install, "rev-parse", "HEAD")).stdout.toString().trim()).toBe(detached);
+  expect((await git(install, "rev-parse", saved)).stdout.toString().trim()).not.toBe(detached);
+  await git(install, "branch", "-d", saved);
+
+  r = await forceToUpstream(install, "main", "origin/main", backup);
+  expect(r.ok).toBe(true);
+  expect(r.note).toContain(saved);
+  expect((await git(install, "rev-parse", saved)).stdout.toString().trim()).toBe(detached);
+  expect((await git(install, "symbolic-ref", "--short", "HEAD")).stdout.toString().trim()).toBe("main");
+  expect(readFileSync(join(install, "a.ts"), "utf8")).toBe("v2\n");
+
+  await git(install, "checkout", "--detach", "-q", detached);
+  r = await forceToUpstream(install, "main", "origin/main", backup);
+  expect(r.ok).toBe(true);
+  expect((await git(install, "rev-parse", saved)).stdout.toString().trim()).toBe(detached);
+});
+
+test("a TodoWrite list becomes the run's plan, the step in progress named by its active form", () => {
+  expect(planOf({ todos: [
+    { content: "Read the screenshots", status: "completed", activeForm: "Reading" },
+    { content: "Build the checklist", status: "in_progress", activeForm: "Building the checklist" },
+    { content: "Open the PR", status: "pending", activeForm: "Opening" },
+    { content: "  ", status: "pending" },
+  ] })).toEqual([
+    { text: "Read the screenshots", state: "done" },
+    { text: "Building the checklist", state: "active" },
+    { text: "Open the PR", state: "todo" },
+  ]);
+  expect(planOf({})).toBeNull();
+  expect(planOf({ todos: [{ content: "x".repeat(300), status: "pending" }] })![0].text.length).toBe(120);
 });

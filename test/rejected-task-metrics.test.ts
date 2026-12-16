@@ -35,15 +35,16 @@ test("metrics attribute retained rejected tasks to their recorded disposition", 
     rejected("T-13", { approval: "superseded:D-M0020" });
     rejected("T-14", { approval: "superseded:unrunnable" });
     rejected("T-15", { approval: "superseded:unknown" });
+    rejected("T-16", { approval: "superseded:resolved" }); // what rules.ts writes when it retires an open card
 
     const run = Bun.spawnSync([process.execPath, "src/cli.ts", "metrics", "1"], {
       env: { ...process.env, NOOP_HOME: root, HUB_DATA: data, HUB_SYNC: "local" },
     });
     expect(run.exitCode).toBe(0);
     const metrics = JSON.parse(readFileSync(join(data, "fleet", "metrics.json"), "utf8"));
-    expect(metrics.proposals_rejected_total).toBe(15);
+    expect(metrics.proposals_rejected_total).toBe(16);
     expect(metrics.rejected_task_reasons).toEqual({
-      scope: "all_retained_records", system_superseded: 2, system_unrunnable: 1, cancelled: 1,
+      scope: "all_retained_records", system_superseded: 3, system_unrunnable: 1, cancelled: 1,
       owner_batch_none: 1, owner_batch_unselected: 1, unclassified: 9,
     });
   } finally {

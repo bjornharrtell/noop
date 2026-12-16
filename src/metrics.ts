@@ -36,7 +36,10 @@ export function refAgeMinutes(root = CODE): number | null {
 function rejectedTaskReason(task: Record<string, string>, batches: Map<string, Record<string, string>>) {
   if (task.cancelled) return "cancelled";
   if (task.approval === "superseded:unrunnable") return "system_unrunnable";
-  if (/^superseded:[TD]-[^\s/]+$/.test(task.approval ?? "")) return "system_superseded";
+  // `superseded:resolved` is the framework's own retirement value (rules.ts retires an open memory-budget card), so
+  // classify it with the other supersede forms. On 2026-12-10 the hub held 39 such cards and every one reported as
+  // "unclassified", i.e. as unexplained owner rejections, while the architect read the metric to judge the fleet.
+  if (/^superseded:(?:resolved|[TD]-[^\s/]+)$/.test(task.approval ?? "")) return "system_superseded";
   const batchId = task.approval?.match(/^rejected:(P-[^\s/]+)$/)?.[1];
   const batch = batchId && batches.get(batchId);
   if (!batch || !/^owner(?:\([^)]+\))?$/.test(batch.answered_by ?? "")) return "unclassified";
@@ -51,7 +54,7 @@ function rejectedTaskReason(task: Record<string, string>, batches: Map<string, R
   return "owner_batch_unselected";
 }
 
-export function computeMetrics(days = 7) {
+export function computeMetrics(days = 7, { persist = true } = {}) {
   const since = Date.now() - days * 86400e3;
   const closedCards = list(P("decisions", "closed")).map((p) => readDoc(p).meta);
   const menuReplacements = new Map(closedCards
@@ -110,7 +113,15 @@ export function computeMetrics(days = 7) {
       oldest_open_days: openAges.length ? Math.round((Date.now() - Math.min(...openAges)) / 86400e3) : 0, by_judge: byWho(/^judge/), by_owner: byWho(/^owner\(/), owner_overrides_of_judge: byWho(/override/),
       owner_accepted_recommendation: rubberStamp },
   };
-  mkdirSync(P("fleet"), { recursive: true });
-  writeFileSync(P("fleet", "metrics.json"), JSON.stringify(out, null, 2));
+  if (persist) {
+    mkdirSync(P("fleet"), { recursive: true });
+    writeFileSync(P("fleet", "metrics.json"), JSON.stringify(out, null, 2));
+  }
   return out;
+}
+
+export function evolutionMetrics(source?: string) {
+  if (!source?.startsWith("routine:")) return;
+  const days = source === "routine:evolve-deep" ? 30 : 7;
+  return computeMetrics(days, { persist: days === 7 });
 }

@@ -294,9 +294,11 @@ export function createDemoHub(opts: { now?: () => number; pace?: number } = {}) 
       }
       case "GET /api/tasks": {
         const needle = q("q").toLowerCase(), offset = Number(q("offset")) || 0, limit = Number(q("limit")) || 30;
+        const states = ({ active: ["active"], waiting: ["inbox", "waiting", "nohost", "parked"], blocked: ["blocked"], done: ["done"], failed: ["failed", "cancelled"] } as Record<string, string[]>)[q("state")];
         const all = tasks.filter((t) => !needle || `${t.id} ${t.title} ${t.agent}`.toLowerCase().includes(needle))
-          .sort((a, c) => String(c.updated ?? "").localeCompare(String(a.updated ?? "")));
-        return ok({ tasks: all.slice(offset, offset + limit), total: all.length });
+          .filter((t) => !states || states.includes(String(t.state ?? "")))
+          .sort((a, c) => { const k = q("sort") === "created" ? "created" : "updated"; return String(c[k] ?? c.updated ?? "").localeCompare(String(a[k] ?? a.updated ?? "")); });
+        return ok({ tasks: all.slice(offset, offset + limit).map((t) => ({ ...t, summary: t.runs?.at(-1)?.summary })), total: all.length });
       }
       case "GET /api/tasks/get": {
         const t = tasks.find((x) => x.id === q("id"));

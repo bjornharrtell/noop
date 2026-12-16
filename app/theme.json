@@ -4,7 +4,7 @@
     "theme": {
       "radius": "10px",
       "radius-card": "12px",
-      "radius-control": "8px",
+      "radius-control": "6px",
       "brand-fill": "#111111",
       "on-brand": "#ffffff",
       "avatar-1": "#c6363c",

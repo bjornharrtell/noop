@@ -7,7 +7,7 @@ description: >
 inputs:
   ref:
     description: >
-      A longbridge/nsh release tag (`nightly`, `v0.9.0`, ...) to use its prebuilt CLI and runtimes, or a commit to build
+      A longbridge/nsh release tag (`nightly`, `v0.10.0`, ...) to use its prebuilt CLI and runtimes, or a commit to build
     required: true
   target:
     description: linux, windows, macos, ios, android or web
@@ -56,11 +56,45 @@ runs:
       run: |
         if [ "$RUNNER_OS" = Linux ]; then . /etc/os-release; echo "key=-$ID$VERSION_ID" >> "$GITHUB_OUTPUT"; fi
 
+    # Use the prebuilt NSH release via native-shell/setup-nsh when `ref` is a release tag (`v0.10.0`, `nightly`).
+    # The Linux runtime is built from source below (without WebKitGTK), and an iOS runtime linked with an SDK older
+    # than 27 falls back to a source build.
+    - id: setup-nsh
+      if: steps.ref.outputs.release != '' && inputs.target != 'linux'
+      uses: native-shell/setup-nsh@v1
+      with:
+        version: ${{ steps.ref.outputs.release }}
+        components: ${{ inputs.target == 'ios' && 'ios' || inputs.target == 'android' && 'android' || inputs.target == 'web' && 'web' || '' }}
+
+    - id: prebuilt
+      if: steps.ref.outputs.release != '' && inputs.target != 'linux'
+      shell: bash
+      env:
+        RELEASE: ${{ steps.ref.outputs.release }}
+        TARGET: ${{ inputs.target }}
+      run: |
+        if [ "$TARGET" = ios ]; then
+          nsh_root="$(cd "$(dirname "$(command -v nsh)")/.." && pwd)"
+          if ! bash "$GITHUB_WORKSPACE/scripts/check-ios-sdk.sh" "$nsh_root/runtime/ios/iphoneos/nsh-ios-app"; then
+            echo "NSH $RELEASE iOS runtime is linked with an older SDK: building from source"
+            exit 0
+          fi
+        fi
+        echo "used=true" >> "$GITHUB_OUTPUT"
+
     - id: cache
+      if: steps.prebuilt.outputs.used != 'true'
       uses: actions/cache@v4
       with:
         path: ~/.nsh-dist
         key: nsh-dist-${{ runner.os }}-${{ runner.arch }}${{ steps.image.outputs.key }}-${{ inputs.target }}-${{ steps.ref.outputs.sha }}${{ steps.apple-sdk.outputs.key }}${{ inputs.target == 'linux' && '-features-v2' || '' }}
+
+    # For Linux releases, still grab the prebuilt CLI via setup-nsh so only the WebKitGTK-less runtime is built below.
+    - id: setup-nsh-linux
+      if: inputs.target == 'linux' && steps.ref.outputs.release != '' && steps.cache.outputs.cache-hit != 'true'
+      uses: native-shell/setup-nsh@v1
+      with:
+        version: ${{ steps.ref.outputs.release }}
 
     # `nsh package` needs a JDK and the SDK's platform for Android, cached or not.
     - if: inputs.target == 'android'
@@ -76,51 +110,7 @@ runs:
         fi
         test -f "$ANDROID_HOME/platforms/android-35/android.jar"
 
-    # Use the prebuilt NSH release when it is exactly the pinned commit: it has the CLI and every runtime in the
-    # release layout, so packaging skips the Rust build, Intel macOS and iOS included. The Linux runtime is still
-    # built here because the nightly's links WebKitGTK and noop's is built without it. An iOS runtime linked with an
-    # SDK older than 27 falls back to a source build.
-    - id: nightly
-      if: steps.cache.outputs.cache-hit != 'true'
-      shell: bash
-      env:
-        GH_TOKEN: ${{ github.token }}
-        REF: ${{ steps.ref.outputs.sha }}
-        RELEASE: ${{ steps.ref.outputs.release }}
-        TARGET: ${{ inputs.target }}
-      run: |
-        if [ -z "$RELEASE" ]; then
-          echo "$REF is not an NSH release: building from source"
-          exit 0
-        fi
-        case "$RUNNER_OS-$RUNNER_ARCH" in
-          Linux-X64) asset=nsh-linux-x86_64.tar.gz ;;
-          macOS-ARM64) asset=nsh-macos-arm64.tar.gz ;;
-          Windows-X64) asset=nsh-windows-x86_64.zip ;;
-          *) echo "No NSH $RELEASE for $RUNNER_OS-$RUNNER_ARCH: building from source"; exit 0 ;;
-        esac
-        assets=("$asset")
-        [ "$TARGET" != ios ] || assets+=(nsh-ios-macos-arm64.tar.gz)
-        tmp="$RUNNER_TEMP/nsh-nightly"
-        rm -rf "$tmp" && mkdir -p "$tmp"
-        mkdir -p "$tmp/x"
-        for a in "${assets[@]}"; do
-          gh release download "$RELEASE" -R longbridge/nsh -p "$a" -p "$a.sha256" -D "$tmp"
-          (cd "$tmp" && sha256sum -c "$a.sha256" 2>/dev/null || shasum -a 256 -c "$a.sha256")
-          case "$a" in
-            *.zip) unzip -q -o "$tmp/$a" -d "$tmp/x" ;;
-            *) tar xzf "$tmp/$a" -C "$tmp/x" ;;
-          esac
-        done
-        if [ "$TARGET" = ios ] && ! bash "$GITHUB_WORKSPACE/scripts/check-ios-sdk.sh" "$tmp/x/nsh/runtime/ios/iphoneos/nsh-ios-app"; then
-          echo "NSH $RELEASE iOS runtime is linked with an older SDK: building from source"
-          exit 0
-        fi
-        rm -rf "$HOME/.nsh-dist" && mkdir -p "$HOME/.nsh-dist"
-        cp -R "$tmp/x/nsh/bin" "$tmp/x/nsh/runtime" "$HOME/.nsh-dist/"
-        echo "used=true" >> "$GITHUB_OUTPUT"
-
-    - if: steps.cache.outputs.cache-hit != 'true' && (steps.nightly.outputs.used != 'true' || inputs.target == 'linux')
+    - if: steps.prebuilt.outputs.used != 'true' && steps.cache.outputs.cache-hit != 'true'
       uses: actions/checkout@v4
       with:
         repository: longbridge/nsh
@@ -185,16 +175,20 @@ runs:
         # rustc can overflow its default stack on the `windows` crate.
         echo "RUST_MIN_STACK=268435456" >> "$GITHUB_ENV"
 
-    - if: steps.cache.outputs.cache-hit != 'true' && (steps.nightly.outputs.used != 'true' || inputs.target == 'linux')
+    - if: steps.prebuilt.outputs.used != 'true' && steps.cache.outputs.cache-hit != 'true'
       shell: bash
       working-directory: .nsh-src
       env:
         TARGET: ${{ inputs.target }}
-        NIGHTLY: ${{ steps.nightly.outputs.used }}
+        RELEASE: ${{ steps.ref.outputs.release }}
       run: |
         out="$HOME/.nsh-dist"
         exe=""; [ "$RUNNER_OS" != Windows ] || exe=.exe
-        if [ "$NIGHTLY" != true ]; then
+        if [ -n "$RELEASE" ] && command -v nsh > /dev/null 2>&1; then
+          nsh_root="$(cd "$(dirname "$(command -v nsh)")/.." && pwd)"
+          rm -rf "$out" && mkdir -p "$out"
+          cp -R "$nsh_root/bin" "$nsh_root/runtime" "$out/"
+        else
           # A main commit, as a nightly is: the CLI then builds the app's Rust (nsh-extra) at this commit too.
           NSH_CHANNEL=nightly cargo build --release --locked -p nsh-cli
           install -d "$out/bin"
@@ -238,13 +232,13 @@ runs:
         esac
 
     # Preserve the expensive macOS build even if a later packaging or validation step fails.
-    - if: inputs.target == 'macos' && steps.cache.outputs.cache-hit != 'true'
+    - if: inputs.target == 'macos' && steps.prebuilt.outputs.used != 'true' && steps.cache.outputs.cache-hit != 'true'
       uses: actions/cache/save@v4
       with:
         path: ~/.nsh-dist
         key: nsh-dist-${{ runner.os }}-${{ runner.arch }}${{ steps.image.outputs.key }}-${{ inputs.target }}-${{ steps.ref.outputs.sha }}${{ steps.apple-sdk.outputs.key }}
 
-    - if: inputs.target == 'ios'
+    - if: inputs.target == 'ios' && steps.prebuilt.outputs.used != 'true'
       shell: bash
       run: bash "$GITHUB_WORKSPACE/scripts/check-ios-sdk.sh" "$HOME/.nsh-dist/runtime/ios/iphoneos/nsh-ios-app"
 
@@ -255,7 +249,8 @@ runs:
         TMPDIR="$RUNNER_TEMP" NSH="$HOME/.nsh-dist/bin/nsh" \
           bash "$GITHUB_WORKSPACE/scripts/check-linux-runtime.sh" "$HOME/.nsh-dist/runtime/linux/nsh-linux-app"
 
-    - shell: bash
+    - if: steps.prebuilt.outputs.used != 'true'
+      shell: bash
       run: |
         bin="$HOME/.nsh-dist/bin"
         [ "$RUNNER_OS" != Windows ] || bin="$(cygpath -w "$bin")"

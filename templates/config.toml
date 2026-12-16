@@ -162,7 +162,7 @@ every = "daily 04:00"
 name = "evolve"
 every = "daily 03:30"
 agent = "architect"
-prompt = "Run your evolve loop (see profile) on the last 7 days. fleet/metrics.json was just refreshed."
+prompt = "Run your evolve loop (see profile) on the last 7 days."
 
 [[routine]]
 name = "evolve-deep"
