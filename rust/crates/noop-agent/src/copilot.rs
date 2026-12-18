@@ -62,6 +62,7 @@ impl PermissionHandler for Gates {
             Some(reason) => {
                 let what = data.tool_call_id.clone().unwrap_or_else(|| "a request".into());
                 self.blocked.lock().map(|mut b| b.push(format!("{what}: {reason}"))).ok();
+                gates::record_refusal(&self.cwd, &data.extra, reason);
                 PermissionResult::reject(Some(reason.to_string()))
             }
             None => PermissionResult::approve_once(),

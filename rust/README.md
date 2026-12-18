@@ -261,6 +261,12 @@ Insights (b855bb8, fa1d88e) was ported in 0.1.35.
 Not ported: capability tags, merging or pushing in listed repos, PR status in chat, showing a saved secret,
 Slack, and the AI-account features. The merged web app has controls for some of these that this server does not answer.
 
+## Added in 0.1.38
+
+- The weekly security check can do its job: a run may read files anywhere (writes stay inside its working folder) and
+  look at the permissions of credential files (`ls`, `stat`, `find`) but not read them. The text of a report is not
+  scanned for credential words. Refused requests are written to the journal (`🚫 T-0008: …`).
+
 ## Added in 0.1.37
 
 - Merged upstream through `4f01099` (NSH 0.10). The Insights page is gone upstream, so it is gone here too.

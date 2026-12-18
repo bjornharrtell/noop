@@ -298,6 +298,12 @@ pub async fn work_once(ctx: &Ctx, host: &str, agent: &dyn Agent) -> Result<Optio
             return Ok(Some(Done { id, result: "cancelled by the owner".into() }));
         }
     };
+    // what the gates refused, so a run that reports "rejected" can be understood
+    let refused = crate::gates::take_refusals(&cwd);
+    if !refused.is_empty() {
+        let shown: Vec<&str> = refused.iter().take(5).map(String::as_str).collect();
+        journal(ctx, host, &format!("🚫 {id}: {} request(s) refused: {}", refused.len(), shown.join(" | ")));
+    }
     // the owner may have added to the task while it ran (on any machine): take the newest body, so their words survive
     let _ = crate::pull(ctx).await;
     if !active.is_file() {

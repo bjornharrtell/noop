@@ -1,9 +1,10 @@
 //! What an agent run may not do, whatever the agent decides.
 //!
-//! The blocks are the product's: merging, releasing, publishing, force-pushing, deleting a repository, reading
+//! The blocks are the product's: merging, releasing, publishing, pushing to main, deleting a repository, reading
 //! credentials, and writing outside the run's working directory. Everything else is approved, because a run that asks
-//! every few seconds is useless. A later slice lets one owner decision unlock a single class for one run; until then a
-//! block is final.
+//! every few seconds is useless. Reading outside the working directory is fine (the weekly security check reads
+//! /etc/ssh/sshd_config); reading credential files is not, though looking at their permissions is. A later slice lets
+//! one owner decision unlock a single class for one run; until then a block is final.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -74,10 +75,67 @@ pub fn blocked_shell(cmd: &str) -> Option<&'static str> {
             return Some(reason);
         }
     }
-    if c.contains("secrets") || SECRET_HINTS.iter().any(|h| c.contains(h)) {
+    // a command may look at a credential file's permissions (ls, stat, find), never at its contents
+    if segments(cmd).iter().any(|seg| {
+        let text = seg.join(" ").to_lowercase();
+        (text.contains("secrets") || SECRET_HINTS.iter().any(|h| text.contains(h))) && !metadata_only(seg)
+    }) {
         return Some("credentials stay out of agent runs");
     }
     None
+}
+
+/// The commands of a script, each as its words: split at `;`, `&`, `|`, newlines, parentheses and backticks, so a
+/// command inside `$(...)` is read on its own.
+fn segments(cmd: &str) -> Vec<Vec<String>> {
+    cmd.split(['\n', ';', '&', '|', '(', ')', '`'])
+        .map(|part| part.split_whitespace().map(|w| w.trim_matches(['"', '\'']).to_string()).filter(|w| !w.is_empty()).collect::<Vec<_>>())
+        .filter(|words| !words.is_empty())
+        .collect()
+}
+
+/// The first word of a command, past `VAR=value` prefixes.
+fn program(words: &[String]) -> &str {
+    words.iter().find(|w| !w.contains('=')).map(String::as_str).unwrap_or("")
+}
+
+/// Does this command only look at names, modes and owners, never at contents?
+fn metadata_only(words: &[String]) -> bool {
+    match program(words) {
+        "ls" | "stat" | "test" | "[" | "readlink" | "namei" => true,
+        "find" => {
+            let mut next = words.iter().skip_while(|w| w.as_str() != "find").skip(1);
+            while let Some(w) = next.next() {
+                match w.as_str() {
+                    "-delete" | "-fprint" | "-fprint0" | "-fls" | "-ok" | "-okdir" => return false,
+                    "-exec" | "-execdir" if !matches!(next.next().map(String::as_str), Some("stat" | "ls")) => return false,
+                    _ => {}
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Programs that write or change files.
+const WRITERS: &[&str] = &["rm", "rmdir", "mv", "cp", "tee", "dd", "chmod", "chown", "chgrp", "truncate", "ln", "install", "mkdir", "touch", "shred", "rsync", "tar", "unzip", "patch"];
+
+/// Could this command change a file? A guess from its words; it is what decides whether the files it names must be
+/// inside the working directory.
+fn writes(cmd: &str) -> bool {
+    // sending output nowhere is not writing
+    let cleaned = ["2>&1", "&>/dev/null", "2>/dev/null", ">/dev/null", ">&2"].iter().fold(cmd.to_string(), |c, n| c.replace(n, " "));
+    segments(&cleaned).iter().any(|words| {
+        let p = program(words);
+        let has = |w: &str| words.iter().any(|x| x == w);
+        WRITERS.contains(&p)
+            || words.iter().any(|w| w.contains('>'))
+            || (p == "sed" && (has("-i") || has("--in-place")))
+            || (matches!(p, "curl" | "wget") && (has("-o") || has("-O") || has("--output")))
+            || (p == "find" && !metadata_only(words))
+            || (p == "git" && (has("checkout") || has("clean") || has("reset") || has("restore")))
+    })
 }
 
 /// Directories outside the working directory that a run may use: the owner's downloaded attachments.
@@ -93,10 +151,17 @@ pub fn allow_dir(dir: &Path) {
 /// Why writing (or reading) this path is refused, if it is: it must stay inside the working directory and away from
 /// credential files.
 pub fn blocked_path(path: &str, cwd: &Path) -> Option<&'static str> {
+    secret_path(path).or_else(|| outside_cwd(path, cwd))
+}
+
+/// A path that carries credentials.
+fn secret_path(path: &str) -> Option<&'static str> {
     let p = path.to_lowercase();
-    if SECRET_HINTS.iter().any(|h| p.contains(h)) {
-        return Some("credentials stay out of agent runs");
-    }
+    SECRET_HINTS.iter().any(|h| p.contains(h)).then_some("credentials stay out of agent runs")
+}
+
+/// A path outside the working directory (and the allowed ones).
+fn outside_cwd(path: &str, cwd: &Path) -> Option<&'static str> {
     let candidate = if Path::new(path).is_absolute() { Path::new(path).to_path_buf() } else { cwd.join(path) };
     let normalized = match candidate.canonicalize() {
         Ok(p) => p,
@@ -118,31 +183,96 @@ pub fn blocked_path(path: &str, cwd: &Path) -> Option<&'static str> {
     }
 }
 
-/// Every string inside a permission request's arguments, so a rule can be applied without knowing each shape.
-fn strings(v: &Value, out: &mut Vec<String>) {
+/// Keys of a permission request that name a file the tool reads or writes.
+const PATH_KEYS: &[&str] = &["fileName", "filePath", "path", "file", "directory", "dir", "target", "destination"];
+
+/// Keys that hold the command a shell tool runs.
+const COMMAND_KEYS: &[&str] = &["fullCommandText", "command", "cmd"];
+
+/// The refusal reason for one permission request, if any. A shell command is judged by its text and the files it may
+/// touch; a file tool by the file it names, never by the text it writes into it (a security report is allowed to say
+/// that `~/.ssh/authorized_keys` is too open).
+pub fn blocked_request(extra: &Value, cwd: &Path) -> Option<&'static str> {
+    check(extra, "", cwd)
+}
+
+fn check(v: &Value, inherited_kind: &str, cwd: &Path) -> Option<&'static str> {
     match v {
-        Value::String(s) => out.push(s.clone()),
-        Value::Array(a) => a.iter().for_each(|x| strings(x, out)),
-        Value::Object(o) => o.values().for_each(|x| strings(x, out)),
-        _ => {}
+        Value::Array(a) => a.iter().find_map(|x| check(x, inherited_kind, cwd)),
+        Value::Object(o) => {
+            let kind = o.get("kind").and_then(Value::as_str).unwrap_or(inherited_kind);
+            if let Some(cmd) = COMMAND_KEYS.iter().find_map(|k| o.get(*k).and_then(Value::as_str)) {
+                if let Some(reason) = blocked_shell(cmd) {
+                    return Some(reason);
+                }
+                // files the command may touch: anywhere to read, only inside the working directory to write
+                let writer = writes(cmd);
+                let looks_only = segments(cmd).iter().all(|s| metadata_only(s));
+                for p in o.get("possiblePaths").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+                    if !looks_only {
+                        if let Some(reason) = secret_path(p) {
+                            return Some(reason);
+                        }
+                    }
+                    if writer {
+                        if let Some(reason) = outside_cwd(p, cwd) {
+                            return Some(reason);
+                        }
+                    }
+                }
+            }
+            for (k, val) in o {
+                if PATH_KEYS.contains(&k.as_str()) {
+                    if let Some(p) = val.as_str() {
+                        if let Some(reason) = secret_path(p) {
+                            return Some(reason);
+                        }
+                        // a read may go anywhere; anything else is a write until it says otherwise
+                        if kind != "read" {
+                            if let Some(reason) = outside_cwd(p, cwd) {
+                                return Some(reason);
+                            }
+                        }
+                    }
+                } else if val.is_object() || val.is_array() {
+                    if let Some(reason) = check(val, kind, cwd) {
+                        return Some(reason);
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
     }
 }
 
-/// The refusal reason for one permission request, if any.
-pub fn blocked_request(extra: &Value, cwd: &Path) -> Option<&'static str> {
-    let mut all = Vec::new();
-    strings(extra, &mut all);
-    for s in &all {
-        if let Some(reason) = blocked_shell(s) {
-            return Some(reason);
-        }
-        if s.contains('/') {
-            if let Some(reason) = blocked_path(s, cwd) {
-                return Some(reason);
-            }
+/// Refusals of the runs in each working directory, for the journal: a refused request is otherwise invisible, and the
+/// run just reports that it "was rejected".
+static REFUSALS: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+
+/// Remember a refusal: why, and what was asked (cut short, secrets redacted).
+pub fn record_refusal(cwd: &Path, request: &Value, reason: &str) {
+    fn find(v: &Value, keys: &[&str]) -> Option<String> {
+        match v {
+            Value::Object(o) => keys.iter().find_map(|k| o.get(*k).and_then(Value::as_str).map(String::from)).or_else(|| o.values().find_map(|x| find(x, keys))),
+            Value::Array(a) => a.iter().find_map(|x| find(x, keys)),
+            _ => None,
         }
     }
-    None
+    let asked = find(request, COMMAND_KEYS).or_else(|| find(request, PATH_KEYS)).unwrap_or_default();
+    let asked: String = crate::learn::redact(&asked).split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect();
+    let mut all = REFUSALS.lock().unwrap_or_else(|e| e.into_inner());
+    if all.len() < 200 {
+        all.push((cwd.to_path_buf(), format!("{reason}: {asked}")));
+    }
+}
+
+/// The refusals recorded for runs in `cwd`, and forget them.
+pub fn take_refusals(cwd: &Path) -> Vec<String> {
+    let mut all = REFUSALS.lock().unwrap_or_else(|e| e.into_inner());
+    let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut *all).into_iter().partition(|(d, _)| d == cwd);
+    *all = rest;
+    mine.into_iter().map(|(_, m)| m).collect()
 }
 
 #[cfg(test)]
@@ -227,6 +357,70 @@ mod tests {
         assert!(blocked_path(file.to_str().unwrap(), &work).is_none());
         assert!(blocked_path(base.join("other").to_str().unwrap(), &work).is_some());
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn credential_files_may_be_looked_at_but_not_read() {
+        for cmd in [
+            "stat -c '%a %n' ~/.ssh/authorized_keys",
+            "ls -la ~/.ssh/",
+            "ls -l ~/.aws/credentials ~/.noop/noop.toml",
+            "find ~/work -name .env -maxdepth 3 -exec stat -c '%a %n' {} +",
+            "test -r ~/.netrc && echo readable",
+        ] {
+            assert!(blocked_shell(cmd).is_none(), "{cmd}");
+        }
+        for cmd in [
+            "cat ~/.ssh/authorized_keys",
+            "find ~ -name .env -exec cat {} +",
+            "find ~ -name .env -delete",
+            "stat x && cat ~/.env",
+            "ls $(cat ~/.ssh/id_rsa)",
+            "head ~/.netrc",
+            "grep -r secrets .",
+        ] {
+            assert!(blocked_shell(cmd).is_some(), "{cmd}");
+        }
+    }
+
+    fn shell(cmd: &str, paths: &[&str]) -> Value {
+        json!({ "requestId": "r", "permissionRequest": { "kind": "shell", "fullCommandText": cmd, "intention": "check", "possiblePaths": paths, "possibleUrls": [] } })
+    }
+
+    #[test]
+    fn a_run_may_read_anywhere_but_write_only_inside() {
+        let dir = std::env::temp_dir().join(format!("noop-gates4-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("reports")).unwrap();
+        // reading the system, as the security check must
+        assert!(blocked_request(&shell("cat /etc/os-release", &["/etc/os-release"]), &dir).is_none());
+        assert!(blocked_request(&shell("grep -E '^PermitRootLogin' /etc/ssh/sshd_config 2>/dev/null", &["/etc/ssh/sshd_config"]), &dir).is_none());
+        assert!(blocked_request(&shell("last -n 20", &["/var/log/wtmp"]), &dir).is_none());
+        assert!(blocked_request(&shell("stat -c '%a %n' ~/.ssh/authorized_keys", &["/home/u/.ssh/authorized_keys"]), &dir).is_none());
+        // but not credentials, and not writing outside
+        assert!(blocked_request(&shell("cat ~/.ssh/id_rsa", &["/home/u/.ssh/id_rsa"]), &dir).is_some());
+        assert!(blocked_request(&shell("rm /tmp/x", &["/tmp/x"]), &dir).is_some());
+        assert!(blocked_request(&shell("echo hi > /etc/x", &["/etc/x"]), &dir).is_some());
+        assert!(blocked_request(&shell("sed -i s/a/b/ /etc/hosts", &["/etc/hosts"]), &dir).is_some());
+        assert!(blocked_request(&shell("cargo build > out.log", &["out.log"]), &dir).is_none(), "inside is fine");
+        // file tools: the report may say what it found, and still must stay inside
+        let write = |name: &str, text: &str| json!({ "kind": "write", "fileName": name, "newFileContents": text, "diff": text });
+        let report = "- medium: ~/.ssh/authorized_keys is mode 644; secrets readable by others: /home/u/.env\n";
+        assert!(blocked_request(&write("reports/security/2026-12-14-m.md", report), &dir).is_none());
+        assert!(blocked_request(&write("/etc/cron.d/x", "x"), &dir).is_some());
+        assert!(blocked_request(&write("reports/.env", "x"), &dir).is_some());
+        assert!(blocked_request(&json!({ "kind": "read", "path": "/etc/os-release" }), &dir).is_none());
+        assert!(blocked_request(&json!({ "kind": "read", "path": "/home/u/.ssh/id_rsa" }), &dir).is_some());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn refusals_are_kept_for_the_journal() {
+        let dir = std::env::temp_dir().join("noop-gates-refusals");
+        record_refusal(&dir, &shell("cat ~/.ssh/id_rsa", &[]), "credentials stay out of agent runs");
+        assert!(take_refusals(Path::new("/elsewhere")).is_empty());
+        let got = take_refusals(&dir);
+        assert_eq!(got, ["credentials stay out of agent runs: cat ~/.ssh/id_rsa"]);
+        assert!(take_refusals(&dir).is_empty(), "taken once");
     }
 
     #[test]
