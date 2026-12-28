@@ -56,18 +56,18 @@ jobs:
           mkdir -p "$RUNNER_TEMP/pkg/deploy"
           cp target/release/noop-server "$RUNNER_TEMP/pkg/"
           cp deploy/* "$RUNNER_TEMP/pkg/deploy/"
-          mkdir -p "$GITHUB_WORKSPACE/assets"
-          tar -czf "$GITHUB_WORKSPACE/assets/noop-server-${{ matrix.arch }}-linux.tar.gz" -C "$RUNNER_TEMP/pkg" .
+          mkdir -p "$GITHUB_WORKSPACE/release-assets"
+          tar -czf "$GITHUB_WORKSPACE/release-assets/noop-server-${{ matrix.arch }}-linux.tar.gz" -C "$RUNNER_TEMP/pkg" .
           "$RUNNER_TEMP/pkg/noop-server" version
           # the machine program (noop): one binary per arch, for a machine to install without a toolchain
           mkdir -p "$RUNNER_TEMP/agent"
           cp target/release/noop "$RUNNER_TEMP/agent/"
-          tar -czf "$GITHUB_WORKSPACE/assets/noop-agent-${{ matrix.arch }}-linux.tar.gz" -C "$RUNNER_TEMP/agent" .
+          tar -czf "$GITHUB_WORKSPACE/release-assets/noop-agent-${{ matrix.arch }}-linux.tar.gz" -C "$RUNNER_TEMP/agent" .
           "$RUNNER_TEMP/agent/noop" version
       - uses: actions/upload-artifact@v4
         with:
           name: server-${{ matrix.arch }}
-          path: assets/*
+          path: release-assets/*
 
   web:
     runs-on: ubuntu-24.04
@@ -82,13 +82,13 @@ jobs:
           # Settings › Version shows the release the app was built for.
           [ "$GITHUB_REF_TYPE" != tag ] || printf 'export const CLIENT_VERSION = "%s";\n' "${GITHUB_REF_NAME#server-v}" > src/state/version.ts
           scripts/build-web.sh --build "$GITHUB_RUN_NUMBER"
-          mkdir -p assets
-          tar -czf assets/noop-web.tar.gz -C dist/web/noop .
-          ls -l assets
+          mkdir -p release-assets
+          tar -czf release-assets/noop-web.tar.gz -C dist/web/noop .
+          ls -l release-assets
       - uses: actions/upload-artifact@v4
         with:
           name: web
-          path: assets/*
+          path: release-assets/*
 
   publish:
     if: github.ref_type == 'tag'
@@ -100,14 +100,14 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          path: assets
+          path: release-assets
           merge-multiple: true
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cd assets && sha256sum noop-*.tar.gz > SHA256SUMS && cat SHA256SUMS && cd ..
-          gh release create "$GITHUB_REF_NAME" assets/* --title "Noop server ${GITHUB_REF_NAME#server-v}" --latest \
+          cd release-assets && sha256sum noop-*.tar.gz > SHA256SUMS && cat SHA256SUMS && cd ..
+          gh release create "$GITHUB_REF_NAME" release-assets/noop-*.tar.gz release-assets/SHA256SUMS --title "Noop server ${GITHUB_REF_NAME#server-v}" --latest \
             --notes "Install or update on a Linux VPS: \`curl -fsSL https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}/install.sh | sudo bash\` (see rust/deploy/README.md)."
 
   # The site is uploaded in one job and deployed in another. deploy-pages in the same job as the upload read the run's
