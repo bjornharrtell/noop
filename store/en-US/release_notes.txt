@@ -1,5 +1,4 @@
-- New Pull Requests workspace: review open PRs across your repositories, read private internal Noop reviews and linked task reports, merge directly without waiting for CI, override review status, or dispatch an agent to resolve conflicts and stale change requests.
-- Refined Liquid Glass interface across macOS and iOS: interactive Liquid Glass action pills, animated glass segmented tabs, borderless decision options, frosted menus, and native edge fades that keep scrollbars unobstructed.
-- Native Settings window on Mac with grouped borderless cards, global GitHub repository settings, inline command editing, and cleaner AI account status cards.
-- Copy and save menu on every image, wider report tables, moving tasks between machines, and smarter Slack/Discord reply handling.
-- Stability and scheduler improvements across macOS, Linux, and Windows.
+- Faster Pull Requests workspace: instant PR descriptions, optimistic one-click merges, an always-available floating composer with an embedded live Agent Chat tab, and a right-pane Zoom toggle for reading long descriptions and tables.
+- Streamlined PR triage: opens directly to Mergeable PRs, remembers your last filter tab and repository, protects unapproved PRs behind an explicit bypass-merge action, and uses distinct colors for Open, Approved, Request Changes, and Draft pull requests.
+- Polished Liquid Glass menus, adaptive frosted chat composers, instant toolbar tooltip switching, and pixel-aligned macOS Settings chrome.
+- Fixed GitHub repository syncing and removal persistence in Settings, and eliminated unintended horizontal page scrolling on iPhone PR detail screens.
