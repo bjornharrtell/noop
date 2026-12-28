@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use copilot_sdk::handler::{PermissionHandler, PermissionResult};
-use copilot_sdk::types::{CreateSessionOptions, MessageOptions, PermissionRequestData, RequestId, SessionId};
+use copilot_sdk::types::{CreateSessionOptions, MessageOptions, PermissionRequestData, PermissionRequestKind, RequestId, SessionId};
 use copilot_sdk::{
     CliProgram, Client, ClientMode, ClientOptions, RuntimeConnection, SpawnedProcessOptions,
 };
@@ -58,7 +58,15 @@ struct Gates {
 #[async_trait]
 impl PermissionHandler for Gates {
     async fn handle(&self, _session: SessionId, _request: RequestId, data: PermissionRequestData) -> PermissionResult {
-        match gates::blocked_request(&data.extra, &self.cwd) {
+        let kind = data.kind.as_ref().and_then(|k| match k {
+            PermissionRequestKind::Read => Some("read"),
+            PermissionRequestKind::Write => Some("write"),
+            PermissionRequestKind::Shell => Some("shell"),
+            PermissionRequestKind::Url => Some("url"),
+            PermissionRequestKind::Mcp => Some("mcp"),
+            _ => None,
+        });
+        match gates::blocked_request_with_kind(kind, &data.extra, &self.cwd) {
             Some(reason) => {
                 let what = data.tool_call_id.clone().unwrap_or_else(|| "a request".into());
                 self.blocked.lock().map(|mut b| b.push(format!("{what}: {reason}"))).ok();

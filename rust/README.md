@@ -261,6 +261,20 @@ Insights (b855bb8, fa1d88e) was ported in 0.1.35.
 Not ported: capability tags, merging or pushing in listed repos, PR status in chat, showing a saved secret,
 Slack, and the AI-account features. The merged web app has controls for some of these that this server does not answer.
 
+## Added in 0.1.40
+
+- Fixed remaining permission-gate false rejections during security checks and report writes:
+  - Forward `PermissionRequestData::kind` into `gates::blocked_request_with_kind` so flat `read` requests outside the
+    working directory are not misclassified as writes.
+  - Strip data-only heredoc bodies (`cat`/`tee`/`dd`, never interpreters) before scanning shell commands for credential
+    words so shell-written reports may include `noop security` output verbatim.
+  - Use quote-aware redirection and per-segment write-target detection so `>` inside `awk`/`jq`/`echo` and compound
+    read+local-write commands are not rejected.
+  - Strip shell control-flow keywords (`if`, `then`, `do`, `for`, …) and allow `echo`/`printf` in metadata-only checks
+    while still blocking loops that read credential contents.
+  - Canonicalize the nearest existing ancestor in `outside_cwd` so writes to not-yet-created subdirectories like
+    `reports/security/` succeed even under a symlinked working directory.
+
 ## Added in 0.1.39
 
 - Merged upstream through `53c0956` (123 commits: new repository layout with `App.tsx` + `src/` + `backend/`, Liquid
