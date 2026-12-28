@@ -185,7 +185,12 @@ pub async fn claim(ctx: &Ctx, path: &Path, host: &str) -> Result<Option<PathBuf>
     std::fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let msg = format!("[{host}] claim {id}");
     match crate::commit_once(ctx, &msg).await? {
-        Some(_) => Ok(Some(dest)),
+        Some(_) => {
+            // verify the claim file still exists and names this machine (upstream 360c826, #729)
+            let mine = dest.is_file()
+                && read_doc(&dest).ok().and_then(|d| d.meta.get("claimed_by").cloned()).as_deref() == Some(host);
+            if mine { Ok(Some(dest)) } else { Ok(None) }
+        }
         None => {
             // lost the race: put the task back and drop our copy of the claim
             std::fs::remove_file(&dest).ok();
@@ -206,12 +211,20 @@ fn now_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-/// Did the run die on a 5xx from the model API or its gateway?
+/// Did the run die on a 5xx or dropped API connection from the model API or its gateway?
 pub fn model_outage(error: &str) -> bool {
     let e = error.to_lowercase();
-    ["internal server error", "bad gateway", "service unavailable", "gateway timeout", "overloaded_error", "api error: 5"]
-        .iter()
-        .any(|p| e.contains(p))
+    [
+        "internal server error",
+        "bad gateway",
+        "service unavailable",
+        "gateway timeout",
+        "overloaded_error",
+        "api error: 5",
+        "api error: connection dropped",
+    ]
+    .iter()
+    .any(|p| e.contains(p))
 }
 
 /// A finished task.
@@ -227,7 +240,8 @@ pub async fn work_once(ctx: &Ctx, host: &str, agent: &dyn Agent) -> Result<Optio
     if crate::machine::worker_disabled(ctx) {
         return Ok(None);
     }
-    // a task pinned to another machine, or needing what this one lacks, is left for a machine that fits
+    // a task pinned to another machine, or needing what this one lacks, is left for a machine that fits;
+    // a task whose claim fails is skipped for the rest of the tick, capped at 2 failed claims (upstream 385e100, #678)
     let caps = crate::machine::caps(ctx, host);
     let mine = |p: &PathBuf| {
         let Ok(d) = read_doc(p) else { return true };
@@ -235,8 +249,19 @@ pub async fn work_once(ctx: &Ctx, host: &str, agent: &dyn Agent) -> Result<Optio
         let waiting = d.meta.get("not_before").and_then(|t| t.parse::<u64>().ok()).is_some_and(|t| t > now_secs());
         !waiting && crate::machine::can_run(&d.meta, host, &caps)
     };
-    let Some(path) = inbox(ctx).into_iter().find(mine) else { return Ok(None) };
-    let Some(active) = claim(ctx, &path, host).await? else { return Ok(None) };
+    let mut active = None;
+    let mut failed_claims = 0usize;
+    for path in inbox(ctx).into_iter().filter(mine) {
+        if let Some(a) = claim(ctx, &path, host).await? {
+            active = Some(a);
+            break;
+        }
+        failed_claims += 1;
+        if failed_claims >= 2 {
+            break;
+        }
+    }
+    let Some(active) = active else { return Ok(None) };
     let doc = read_doc(&active)?;
     let id = doc.meta.get("id").cloned().unwrap_or_else(|| "T-?".into());
     let title = doc.meta.get("title").cloned().unwrap_or_default();
@@ -267,7 +292,7 @@ pub async fn work_once(ctx: &Ctx, host: &str, agent: &dyn Agent) -> Result<Optio
     if let Some(n) = note {
         journal(ctx, host, &format!("⚠️ {id} {n}"));
     }
-    if let Some(r) = repo.filter(|_| cwd != ctx.mirror()) {
+    if let Some(r) = repo.filter(|_| cwd != ctx.mirror() && cwd.join(".git").exists()) {
         prompt.push_str(&format!(
             "\n\nYou are in {}, this task's own git worktree of {r}, detached at its default branch: make your own branch, \
              commit and push it. Never work in {r} itself.",

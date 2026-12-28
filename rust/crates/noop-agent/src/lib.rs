@@ -42,6 +42,7 @@ pub mod proposals;
 pub mod learn;
 pub mod decisions;
 pub mod heartbeat;
+pub mod prs;
 
 #[cfg(feature = "copilot")]
 pub mod copilot;

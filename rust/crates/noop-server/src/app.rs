@@ -110,6 +110,8 @@ pub enum Frame {
     Event(Arc<str>),
     /// `{"$status": …}` (sent to ?v=2 sockets only).
     Status(Arc<str>),
+    /// `{"$prs": …}` (sent to ?v=2 sockets only).
+    Prs(Arc<str>),
 }
 
 impl App {

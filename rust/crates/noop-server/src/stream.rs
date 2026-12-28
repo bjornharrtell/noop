@@ -13,6 +13,7 @@ use tokio::sync::broadcast::error::RecvError;
 
 use crate::app::{err, App, Frame, Req};
 use crate::auth::Who;
+use crate::db::kv_get;
 use crate::feed::{status_view, touch_host};
 
 /// The primary pushes live agent activity only while someone looks: tell it when that changes.
@@ -23,6 +24,13 @@ pub fn tell_watchers(app: &App) {
 /// Owner clients that asked for status frames (?v=2) get the dashboard pushed.
 pub fn push_status(app: &App, c: &rusqlite::Connection) {
     let _ = app.owner_tx.send(Frame::Status(Arc::from(json!({ "$status": status_view(app, c) }).to_string())));
+}
+
+/// Owner clients (?v=2) get the Pull Requests workspace snapshot pushed whenever it updates.
+pub fn push_prs(app: &App, c: &rusqlite::Connection) {
+    if let Some(prs) = kv_get(c, "prs") {
+        let _ = app.owner_tx.send(Frame::Prs(Arc::from(json!({ "$prs": prs }).to_string())));
+    }
 }
 
 pub fn open(app: &Arc<App>, req: &Req, w: &Who) -> Response {
@@ -55,13 +63,24 @@ async fn owner_socket(app: Arc<App>, mut socket: WebSocket, v2: bool) {
     let mut rx = app.owner_tx.subscribe();
     app.add_owner_socket(1);
     tell_watchers(&app);
+    if v2 {
+        let initial_prs = {
+            let c = app.db();
+            kv_get(&c, "prs")
+                .filter(|p| p.get("updatedAt").and_then(|u| u.as_str()).is_some_and(|u| !u.is_empty()))
+                .map(|p| json!({ "$prs": p }).to_string())
+        };
+        if let Some(frame) = initial_prs {
+            let _ = socket.send(Message::Text(frame.into())).await;
+        }
+    }
     loop {
         tokio::select! {
             frame = rx.recv() => {
                 let text = match frame {
                     Ok(Frame::Event(s)) => s,
-                    Ok(Frame::Status(s)) if v2 => s,
-                    Ok(Frame::Status(_)) | Err(RecvError::Lagged(_)) => continue,
+                    Ok(Frame::Status(s)) | Ok(Frame::Prs(s)) if v2 => s,
+                    Ok(Frame::Status(_)) | Ok(Frame::Prs(_)) | Err(RecvError::Lagged(_)) => continue,
                     Err(RecvError::Closed) => break,
                 };
                 if socket.send(Message::Text(text.as_ref().into())).await.is_err() {

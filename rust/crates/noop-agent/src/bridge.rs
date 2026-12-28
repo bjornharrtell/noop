@@ -58,9 +58,17 @@ pub async fn step(ctx: &Ctx, host: &str, agent: &dyn Agent, wait_secs: u64) -> R
                 // the owner changed a setting: merge the patch into this machine's config.toml and share it
                 "settings" => {
                     if let Some(patch) = item.get("patch") {
-                        if apply_settings(ctx, patch)? {
+                        let mut clean = patch.clone();
+                        let has_github = clean.get("github").is_some();
+                        if let Some(gh) = clean.get("github").cloned() {
+                            clean["github"] = crate::prs::sanitize_github_patch(&gh);
+                        }
+                        if apply_settings(ctx, &clean)? {
                             crate::commit(ctx, "settings from the app").await?;
                             out.files = true;
+                        }
+                        if has_github {
+                            let _ = crate::prs::sync_repos_with_config(ctx).await;
                         }
                     }
                 }
@@ -75,17 +83,39 @@ pub async fn step(ctx: &Ctx, host: &str, agent: &dyn Agent, wait_secs: u64) -> R
                         out.files = true;
                     }
                 }
-                // an owner action the app sends as an operation; renaming a task is the one this agent knows
-                "op" => {
-                    let op = item.get("op").cloned().unwrap_or_default();
-                    let field = |k: &str| op.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    if field("tool") == "rename_task" {
-                        crate::pull(ctx).await?;
-                        if crate::followup::rename(ctx, &field("id"), &field("title"))? {
-                            journal(ctx, host, &format!("✏️ {} renamed: {}", field("id"), field("title")));
-                            crate::commit(ctx, &format!("[{host}] rename {}", field("id"))).await?;
-                            out.files = true;
-                        }
+                // Pull Requests decision workspace actions from the app
+                "pr_refresh" => {
+                    let force = item.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let repo = item.get("repo").and_then(|v| v.as_str());
+                    if let Err(e) = crate::prs::refresh(ctx, force, repo).await {
+                        journal(ctx, host, &format!("pr refresh failed: {}", first_line(&e)));
+                    }
+                }
+                "pr_detail" => {
+                    let repo = item.get("repo").and_then(|v| v.as_str()).unwrap_or("");
+                    let number = item.get("number").and_then(|v| v.as_u64()).unwrap_or(0);
+                    if !repo.is_empty() && number > 0 {
+                        let _ = crate::prs::hydrate_detail(ctx, repo, number).await;
+                    }
+                }
+                "pr_merge" => {
+                    if let Err(e) = crate::prs::owner_merge(ctx, host, &item).await {
+                        journal(ctx, host, &format!("pr merge failed: {}", first_line(&e)));
+                    }
+                }
+                "pr_title" => {
+                    if let Err(e) = crate::prs::owner_edit_title(ctx, &item).await {
+                        journal(ctx, host, &format!("pr title edit failed: {}", first_line(&e)));
+                    }
+                }
+                "pr_override" => {
+                    if let Err(e) = crate::prs::owner_override(ctx, host, &item).await {
+                        journal(ctx, host, &format!("pr override failed: {}", first_line(&e)));
+                    }
+                }
+                "pr_action" => {
+                    if let Err(e) = crate::prs::dispatch_action(ctx, host, &item).await {
+                        journal(ctx, host, &format!("pr action failed: {}", first_line(&e)));
                     }
                 }
                 // a channel edit or a fleet update is written to the shared files: pull them in

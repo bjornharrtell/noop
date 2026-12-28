@@ -8,9 +8,16 @@ use crate::Ctx;
 use std::path::Path;
 
 /// The memory files every prompt is built around; they go last, so a cut takes the other files first.
-pub const MEMORY_KEEP: [&str; 3] = ["principles.md", "owner.md", "focus.md"];
+/// `principles.md` goes last so a large `focus.md` cannot cut it (upstream 1999942, #664).
+pub const MEMORY_KEEP: [&str; 3] = ["owner.md", "focus.md", "principles.md"];
+/// Policy files kept last so must-ask lists and hard limits are never cut (upstream 1999942, #664).
+pub const POLICIES_KEEP: [&str; 1] = ["autonomy.md"];
 /// Append-only logs: never inlined, only named.
 pub const MEMORY_LOGS: [&str; 2] = ["lessons.md", "judge-feedback.md"];
+
+/// Prompt windows widened so standing instructions and policies fit whole (upstream 812a892, #741).
+pub const POLICIES_MAX: usize = 26_000;
+pub const MEMORY_MAX: usize = 28_000;
 
 pub const AGENT_MEMORY_BUDGET: usize = 7500;
 pub const AGENT_MEMORY_KEEP: usize = 6000;
@@ -201,8 +208,8 @@ pub fn prompt_context(ctx: &Ctx, agent: &str) -> String {
          The fleet's shared files are in {}: write lessons to agents/{agent}/memory.md there, never in a repository.",
         read_tail(&m.join("agents").join(agent).join("profile.md"), 12000).trim(),
         if memory.trim().is_empty() { "(empty)".to_string() } else { memory.trim().to_string() },
-        read_all(&m.join("policies"), 12000, &[]).trim(),
-        read_all(&m.join("memory"), 12000, &MEMORY_KEEP).trim(),
+        read_all(&m.join("policies"), POLICIES_MAX, &POLICIES_KEEP).trim(),
+        read_all(&m.join("memory"), MEMORY_MAX, &MEMORY_KEEP).trim(),
         m.display()
     )
 }
@@ -316,7 +323,16 @@ mod tests {
         let s = read_all(&d, 12000, &MEMORY_KEEP);
         assert!(s.starts_with("[not inlined (logs and archives): lessons.md, memory-archive-x.md;"), "{s}");
         let body = s.split_once('\n').unwrap().1;
-        assert_eq!(body, "### aaa.md\nA\n\n### principles.md\nP\n\n### owner.md\nO");
+        assert_eq!(body, "### aaa.md\nA\n\n### owner.md\nO\n\n### principles.md\nP");
+    }
+
+    #[test]
+    fn policies_keep_autonomy_last_when_cut() {
+        let d = tmp("pol");
+        std::fs::write(d.join("autonomy.md"), "# Autonomy\nNever push to main.\n").unwrap();
+        std::fs::write(d.join("z-long.md"), "x".repeat(300)).unwrap();
+        let s = read_all(&d, 120, &POLICIES_KEEP);
+        assert!(s.contains("### autonomy.md\n# Autonomy\nNever push to main."), "{s}");
     }
 
     #[test]

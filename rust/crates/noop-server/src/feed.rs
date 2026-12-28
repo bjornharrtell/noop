@@ -296,6 +296,118 @@ pub fn routes(app: &Arc<App>, c: &Connection, req: &Req, w: &Who) -> rusqlite::R
             ok(owner_message(app, c, OwnerMsg { text, reply_to, attachments: &files, thread, client_id, channel: room.as_deref() })?)
         }
         (_, "/api/status") => ok(status_view(app, c)),
+        (Method::GET, "/api/prs") => ok(kv_get(c, "prs").unwrap_or_else(|| json!({ "items": [], "repos": [], "updatedAt": "", "ops": [] }))),
+        (Method::POST, "/api/prs/refresh") => {
+            if machine {
+                return Ok(Some(err("forbidden", 403)));
+            }
+            let b = req.json().unwrap_or(Value::Null);
+            let repo = b.get("repo").and_then(Value::as_str).map(|s| s.trim().to_ascii_lowercase()).filter(|r| valid_repo(r));
+            let mut item = json!({ "type": "pr_refresh", "force": b.get("force") == Some(&Value::Bool(true)) });
+            if let Some(r) = repo {
+                item["repo"] = r.into();
+            }
+            to_inbox(app, c, item)?;
+            ok(json!({ "ok": true, "queued": true }))
+        }
+        (Method::POST, "/api/prs/detail") => {
+            if machine {
+                return Ok(Some(err("forbidden", 403)));
+            }
+            let b = req.json().unwrap_or(Value::Null);
+            let repo = b.get("repo").and_then(Value::as_str).unwrap_or("").trim().to_ascii_lowercase();
+            let number = b.get("number").and_then(Value::as_u64).unwrap_or(0);
+            if !valid_repo(&repo) || number == 0 {
+                return Ok(Some(err("repo and number required", 400)));
+            }
+            to_inbox(app, c, json!({ "type": "pr_detail", "repo": repo, "number": number }))?;
+            ok(json!({ "ok": true, "queued": true }))
+        }
+        (Method::POST, "/api/prs/merge") => {
+            if machine {
+                return Ok(Some(err("forbidden", 403)));
+            }
+            let b = req.json().unwrap_or(Value::Null);
+            let repo = b.get("repo").and_then(Value::as_str).unwrap_or("").trim().to_ascii_lowercase();
+            let number = b.get("number").and_then(Value::as_u64).unwrap_or(0);
+            let head_sha = b.get("headSha").and_then(Value::as_str).unwrap_or("").trim();
+            if !valid_repo(&repo) || number == 0 || !valid_sha(head_sha) {
+                return Ok(Some(err("repo, number and headSha required", 400)));
+            }
+            let op_id = format!("merge:{repo}#{number}:{}", app.now());
+            let mut item = json!({
+                "type": "pr_merge",
+                "repo": repo,
+                "number": number,
+                "headSha": head_sha,
+                "deleteBranch": b.get("deleteBranch") == Some(&Value::Bool(true)),
+                "opId": op_id,
+            });
+            if let Some(m) = b.get("method").and_then(Value::as_str).filter(|m| matches!(*m, "squash" | "merge" | "rebase")) {
+                item["method"] = m.into();
+            }
+            if let Some(s) = b.get("subject").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                item["subject"] = crate::app::truncate(s, 256).into();
+            }
+            if let Some(body) = b.get("body").and_then(Value::as_str) {
+                item["body"] = crate::app::truncate(body, 8000).into();
+            }
+            if let Some(t) = b.get("title").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()) {
+                item["title"] = crate::app::truncate(t, 256).into();
+            }
+            to_inbox(app, c, item)?;
+            ok(json!({ "ok": true, "queued": true, "opId": op_id }))
+        }
+        (Method::POST, "/api/prs/title") => {
+            if machine {
+                return Ok(Some(err("forbidden", 403)));
+            }
+            let b = req.json().unwrap_or(Value::Null);
+            let repo = b.get("repo").and_then(Value::as_str).unwrap_or("").trim().to_ascii_lowercase();
+            let number = b.get("number").and_then(Value::as_u64).unwrap_or(0);
+            let title = crate::app::truncate(b.get("title").and_then(Value::as_str).unwrap_or("").trim(), 256);
+            if !valid_repo(&repo) || number == 0 || title.is_empty() {
+                return Ok(Some(err("repo, number and title required", 400)));
+            }
+            let op_id = format!("title:{repo}#{number}:{}", app.now());
+            to_inbox(app, c, json!({ "type": "pr_title", "repo": repo, "number": number, "title": title, "opId": op_id }))?;
+            ok(json!({ "ok": true, "queued": true, "opId": op_id }))
+        }
+        (Method::POST, "/api/prs/override") => {
+            if machine {
+                return Ok(Some(err("forbidden", 403)));
+            }
+            let b = req.json().unwrap_or(Value::Null);
+            let repo = b.get("repo").and_then(Value::as_str).unwrap_or("").trim().to_ascii_lowercase();
+            let number = b.get("number").and_then(Value::as_u64).unwrap_or(0);
+            let status = b.get("status").and_then(Value::as_str).filter(|s| matches!(*s, "approved" | "changes_requested")).unwrap_or("");
+            if !valid_repo(&repo) || number == 0 || status.is_empty() {
+                return Ok(Some(err("repo, number and status required", 400)));
+            }
+            let op_id = format!("override:{repo}#{number}:{}", app.now());
+            let reason = crate::app::truncate(b.get("reason").and_then(Value::as_str).unwrap_or(""), 800);
+            let dispatch_fix = b.get("dispatchFix") == Some(&Value::Bool(true));
+            to_inbox(app, c, json!({ "type": "pr_override", "repo": repo, "number": number, "status": status, "reason": reason, "dispatchFix": dispatch_fix, "opId": op_id }))?;
+            ok(json!({ "ok": true, "queued": true, "opId": op_id }))
+        }
+        (Method::POST, "/api/prs/action") => {
+            if machine {
+                return Ok(Some(err("forbidden", 403)));
+            }
+            let b = req.json().unwrap_or(Value::Null);
+            let repo = b.get("repo").and_then(Value::as_str).unwrap_or("").trim().to_ascii_lowercase();
+            let number = b.get("number").and_then(Value::as_u64).unwrap_or(0);
+            let action = b.get("action").and_then(Value::as_str).filter(|a| {
+                matches!(*a, "resolve_conflict" | "resolve_conflict_and_merge" | "followup_stale" | "review" | "fix_ci" | "custom")
+            }).unwrap_or("");
+            if !valid_repo(&repo) || number == 0 || action.is_empty() {
+                return Ok(Some(err("repo, number and action required", 400)));
+            }
+            let op_id = format!("action:{action}:{repo}#{number}:{}", app.now());
+            let note = crate::app::truncate(b.get("note").and_then(Value::as_str).unwrap_or(""), 1200);
+            to_inbox(app, c, json!({ "type": "pr_action", "repo": repo, "number": number, "action": action, "note": note, "opId": op_id }))?;
+            ok(json!({ "ok": true, "queued": true, "opId": op_id }))
+        }
         (Method::GET, "/api/settings") => ok(kv_get(c, "settings").unwrap_or_else(|| json!({ "current": {}, "effective": {}, "options": {} }))),
         (Method::PUT, "/api/settings") => {
             let Some(patch) = req.json() else { return Ok(Some(err("bad json", 400))) };
@@ -303,6 +415,56 @@ pub fn routes(app: &Arc<App>, c: &Connection, req: &Req, w: &Who) -> rusqlite::R
             let mut view = kv_get(c, "settings").unwrap_or_else(|| json!({ "current": {} }));
             let cur = view.get("current").cloned().unwrap_or_else(|| json!({}));
             view["current"] = deep_merge(cur, &patch);
+            if let Some(gh) = patch.get("github").and_then(Value::as_object) {
+                if !view.get("effective").is_some_and(Value::is_object) {
+                    view["effective"] = json!({});
+                }
+                if !view["effective"].get("github").is_some_and(Value::is_object) {
+                    view["effective"]["github"] = json!({});
+                }
+                if let Some(arr) = gh.get("repos").and_then(Value::as_array) {
+                    let mut seen = std::collections::HashSet::new();
+                    let repos: Vec<String> = arr
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(|r| r.trim().to_ascii_lowercase())
+                        .filter(|r| valid_repo(r) && seen.insert(r.clone()))
+                        .take(40)
+                        .collect();
+                    if !view["current"].get("github").is_some_and(Value::is_object) {
+                        view["current"]["github"] = json!({});
+                    }
+                    view["current"]["github"]["repos"] = json!(repos);
+                    view["effective"]["github"]["repos"] = json!(repos);
+                    if let Some(mut cur_prs) = kv_get(c, "prs").filter(Value::is_object) {
+                        let allowed: std::collections::HashSet<&str> = repos.iter().map(String::as_str).collect();
+                        let next_items: Vec<Value> = cur_prs
+                            .get("items")
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .filter(|x| x.get("repo").and_then(Value::as_str).is_some_and(|r| allowed.contains(r.to_ascii_lowercase().as_str())))
+                            .cloned()
+                            .collect();
+                        let mut next_updated = Map::new();
+                        if let Some(map) = cur_prs.get("repoUpdatedAt").and_then(Value::as_object) {
+                            for (k, v) in map {
+                                if allowed.contains(k.as_str()) {
+                                    next_updated.insert(k.clone(), v.clone());
+                                }
+                            }
+                        }
+                        cur_prs["repos"] = json!(repos);
+                        cur_prs["items"] = Value::Array(next_items);
+                        cur_prs["repoUpdatedAt"] = Value::Object(next_updated);
+                        kv_set(c, "prs", &cur_prs)?;
+                        crate::stream::push_prs(app, c);
+                    }
+                }
+                if let Some(m) = gh.get("default_merge_method").and_then(Value::as_str) {
+                    view["effective"]["github"]["default_merge_method"] = json!(m);
+                }
+            }
             kv_set(c, "settings", &view)?;
             if patch.get("media_days").is_some() {
                 prune_media(app, c, true)?;
@@ -354,36 +516,6 @@ pub fn routes(app: &Arc<App>, c: &Connection, req: &Req, w: &Who) -> rusqlite::R
             }
             to_inbox(app, c, json!({ "type": "cancel", "id": id, "done": b.get("done") == Some(&Value::Bool(true)) }))?;
             ok(json!({ "ok": true }))
-        }
-        // the owner's new title for a task: the primary writes the task file (upstream 16cc94f, #574)
-        (Method::POST, "/api/tasks/rename") => {
-            if machine {
-                return Ok(Some(err("forbidden", 403)));
-            }
-            let b = req.json().unwrap_or(Value::Null);
-            let id = b.get("id").and_then(Value::as_str).unwrap_or("");
-            let title: String = b.get("title").and_then(Value::as_str).unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ").chars().take(120).collect();
-            if !CANCEL_ID.is_match(id) || title.is_empty() {
-                return Ok(Some(err("id and title required", 400)));
-            }
-            to_inbox(app, c, json!({ "type": "op", "op": { "tool": "rename_task", "id": id, "title": title } }))?;
-            // the stored dashboard shows it at once; the machine's next report carries the same title
-            if let Some(mut status) = kv_get(c, "status") {
-                let mut hit = false;
-                for list in ["active", "recent"] {
-                    for t in status.get_mut(list).and_then(Value::as_array_mut).into_iter().flatten() {
-                        if t["id"] == id {
-                            t["title"] = json!(title);
-                            hit = true;
-                        }
-                    }
-                }
-                if hit {
-                    kv_set(c, "status", &status)?;
-                    crate::stream::push_status(app, c);
-                }
-            }
-            ok(json!({ "ok": true, "id": id, "title": title }))
         }
         (Method::GET | Method::PUT, "/api/allow-ips") => {
             if machine {
@@ -462,9 +594,32 @@ pub fn routes(app: &Arc<App>, c: &Connection, req: &Req, w: &Who) -> rusqlite::R
             }
             ok(answer)
         }
+        (Method::PUT, "/api/host/prs") => {
+            if !machine {
+                return Ok(Some(err("forbidden", 403)));
+            }
+            let Some(prs) = req.json().filter(Value::is_object) else { return Ok(Some(err("bad json", 400))) };
+            kv_set(c, "prs", &prs)?;
+            touch_host(app, c)?;
+            crate::stream::push_prs(app, c);
+            ok(json!({ "ok": true, "watchers": app.owner_sockets(), "level": "ok" }))
+        }
         _ => return Ok(None),
     };
     Ok(Some(r))
+}
+
+fn valid_repo(s: &str) -> bool {
+    let Some((owner, name)) = s.split_once('/') else { return false };
+    !owner.is_empty()
+        && !name.is_empty()
+        && !name.contains('/')
+        && owner.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+fn valid_sha(s: &str) -> bool {
+    (7..=40).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn is_falsy(v: &Value) -> bool {

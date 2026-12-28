@@ -36,7 +36,143 @@ pub fn workspace_name(repo: &Path, id: &str) -> String {
 }
 
 fn git(dir: &Path, args: &[&str]) -> Option<std::process::Output> {
-    Command::new("git").arg("-C").arg(dir).args(args).output().ok()
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(dir)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .env("GIT_TERMINAL_PROMPT", "0");
+    if std::env::var_os("GIT_SSH_COMMAND").is_none() {
+        cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes -o ConnectTimeout=5");
+    }
+    cmd.output().ok()
+}
+
+/// `[resources].work_dirs` in `config.toml`, expanded.
+fn work_dirs(ctx: &Ctx) -> Vec<PathBuf> {
+    std::fs::read_to_string(ctx.mirror().join("config.toml"))
+        .ok()
+        .and_then(|t| t.parse::<toml::Value>().ok())
+        .and_then(|d| d.get("resources")?.get("work_dirs")?.as_array().cloned())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|v| v.as_str().map(expand))
+        .collect()
+}
+
+/// Main git checkout (not a linked worktree, whose `.git` is a file).
+fn is_main_checkout(dir: &Path) -> bool {
+    dir.join(".git").is_dir()
+}
+
+/// Parse `github.com[:/]owner/name(.git)?` from a git remote URL as lowercase `owner/name`.
+fn github_slug(url: &str) -> Option<String> {
+    let u = url.trim().trim_end_matches('/');
+    let rest = u
+        .split_once("github.com:")
+        .or_else(|| u.split_once("github.com/"))
+        .map(|(_, r)| r)?;
+    let rest = rest.strip_suffix(".git").unwrap_or(rest);
+    let mut parts = rest.split('/');
+    let (owner, name) = (parts.next()?, parts.next()?);
+    if owner.is_empty() || name.is_empty() || parts.next().is_some() {
+        return None;
+    }
+    Some(format!("{}/{}", owner.to_ascii_lowercase(), name.to_ascii_lowercase()))
+}
+
+fn is_owner_repo(s: &str) -> bool {
+    let Some((a, b)) = s.split_once('/') else { return false };
+    !s.starts_with(['/', '~', '.'])
+        && !a.is_empty()
+        && !b.is_empty()
+        && !b.contains('/')
+        && a.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'))
+        && b.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'))
+}
+
+fn is_bare_repo(s: &str) -> bool {
+    !s.is_empty()
+        && !s.contains('/')
+        && !s.starts_with(['~', '.'])
+        && s.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'))
+}
+
+/// Resolve an `owner/name` slug (by `origin` URL) or bare repo name (unique folder name) to a local main checkout under
+/// `[resources].work_dirs` (direct child, or one folder down; linked worktrees are skipped). Ported from upstream
+/// c63fbb8 (#682) and 1cb9628 (#739).
+pub fn local_checkout(ctx: &Ctx, repo: &str) -> Option<PathBuf> {
+    let repo = repo.trim();
+    let dirs = work_dirs(ctx);
+    if dirs.is_empty() {
+        return None;
+    }
+    let collect = |depth: usize| -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        for base in &dirs {
+            if depth == 0 && is_main_checkout(base) {
+                out.push(base.clone());
+                continue;
+            }
+            let Ok(rd) = std::fs::read_dir(base) else { continue };
+            for e in rd.flatten() {
+                let p = e.path();
+                if !p.is_dir() {
+                    continue;
+                }
+                if depth == 0 {
+                    if is_main_checkout(&p) {
+                        out.push(p);
+                    }
+                } else if !is_main_checkout(&p) {
+                    if let Ok(rd2) = std::fs::read_dir(&p) {
+                        for e2 in rd2.flatten() {
+                            let p2 = e2.path();
+                            if p2.is_dir() && is_main_checkout(&p2) {
+                                out.push(p2);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
+    };
+
+    if is_owner_repo(repo) {
+        let want = repo.to_ascii_lowercase();
+        for depth in [0, 1] {
+            for candidate in collect(depth) {
+                let origin = git(&candidate, &["remote", "get-url", "origin"])
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+                    .unwrap_or_default();
+                if github_slug(&origin).as_deref() == Some(want.as_str()) {
+                    return Some(candidate);
+                }
+            }
+        }
+        return None;
+    }
+
+    if is_bare_repo(repo) {
+        let want = repo.to_ascii_lowercase();
+        for depth in [0, 1] {
+            let matches: Vec<PathBuf> = collect(depth)
+                .into_iter()
+                .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().to_ascii_lowercase() == want))
+                .collect();
+            if matches.len() == 1 {
+                return Some(matches[0].clone());
+            }
+            if matches.len() > 1 {
+                return None;
+            }
+        }
+    }
+    None
 }
 
 /// The directory a task runs in, and a note for the journal when its worktree could not be made.
@@ -46,19 +182,34 @@ fn git(dir: &Path, args: &[&str]) -> Option<std::process::Output> {
 /// already had. When no worktree can be made the task still runs under the workspace root, never in the owner's
 /// checkout. Blocking (git); call it from `spawn_blocking`.
 pub fn task_workspace(ctx: &Ctx, id: &str, repo: Option<&str>) -> (PathBuf, Option<String>) {
-    let Some(repo) = repo.map(str::trim).filter(|r| !r.is_empty()) else { return (ctx.mirror(), None) };
-    let repo = expand(repo);
+    let Some(raw) = repo.map(str::trim).filter(|r| !r.is_empty()) else { return (ctx.mirror(), None) };
     let root = workspace_root(ctx);
-    if repo.starts_with(&root) {
+    let (repo, unresolved) = if is_owner_repo(raw) || is_bare_repo(raw) {
+        match local_checkout(ctx, raw) {
+            Some(p) => (p, false),
+            None => (PathBuf::from(raw.rsplit('/').next().unwrap_or(raw)), true),
+        }
+    } else {
+        (expand(raw), false)
+    };
+    if !unresolved && repo.starts_with(&root) {
         return (repo, None); // already a Noop workspace
     }
     let dir = root.join(workspace_name(&repo, id));
     if dir.exists() {
-        return (dir, None);
+        // an empty folder left by an earlier failed attempt becomes the worktree on resume (upstream c63fbb8)
+        let empty = !dir.join(".git").exists() && std::fs::read_dir(&dir).map(|mut d| d.next().is_none()).unwrap_or(false);
+        if empty && !unresolved && repo.join(".git").exists() {
+            let _ = std::fs::remove_dir(&dir);
+        } else {
+            return (dir, None);
+        }
     }
     std::fs::create_dir_all(&root).ok();
     let note;
-    if repo.join(".git").exists() {
+    if unresolved {
+        note = Some(format!("no local checkout of {raw}; running in an empty folder"));
+    } else if repo.join(".git").exists() {
         let _ = git(&repo, &["fetch", "--quiet", "origin"]);
         let remote = git(&repo, &["rev-parse", "--verify", "--quiet", "origin/HEAD"]).is_some_and(|o| o.status.success());
         let base = if remote { "origin/HEAD" } else { "HEAD" };
@@ -223,5 +374,38 @@ mod tests {
         // the mirror is never removed
         std::fs::create_dir_all(ctx.mirror()).unwrap();
         assert!(!release(&ctx, &ctx.mirror()));
+    }
+
+    #[test]
+    fn owner_repo_and_bare_name_resolve_under_work_dirs() {
+        let t = Tmp::new();
+        let ctx = Ctx::new("http://x", "k", t.path().join("home"));
+        std::fs::create_dir_all(ctx.mirror()).unwrap();
+        let wd = t.path().join("code");
+        let a = wd.join("MyRepo");
+        let b = wd.join("org/other");
+        repo(&a);
+        repo(&b);
+        sh(&a, &["remote", "add", "origin", "git@github.com:Alice/MyRepo.git"]);
+        sh(&b, &["remote", "add", "origin", "https://github.com/Bob/other.git"]);
+        // a linked worktree beside it must be skipped
+        let wt = wd.join("myrepo-wt");
+        sh(&a, &["worktree", "add", "--detach", &wt.to_string_lossy(), "HEAD"]);
+        std::fs::write(ctx.mirror().join("config.toml"), format!("[resources]\nwork_dirs = [\"{}\"]\n", wd.display())).unwrap();
+
+        assert_eq!(local_checkout(&ctx, "alice/myrepo"), Some(a.clone()));
+        assert_eq!(local_checkout(&ctx, "bob/other"), Some(b.clone()));
+        assert_eq!(local_checkout(&ctx, "myrepo"), Some(a.clone()), "bare name case-insensitive");
+        assert_eq!(local_checkout(&ctx, "other"), Some(b.clone()), "one folder down");
+        assert_eq!(local_checkout(&ctx, "nobody/missing"), None);
+
+        // unresolved owner/name runs in empty folder and journals; once cloned, empty leftover becomes a worktree
+        let (dir, note) = task_workspace(&ctx, "T-11", Some("nobody/missing"));
+        assert!(note.unwrap().contains("no local checkout of nobody/missing"));
+        assert!(!dir.join(".git").exists());
+
+        let (dir, note) = task_workspace(&ctx, "T-12", Some("alice/myrepo"));
+        assert_eq!(note, None);
+        assert!(dir.join(".git").is_file(), "got worktree from owner/name");
     }
 }

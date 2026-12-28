@@ -159,8 +159,8 @@ pub fn status(ctx: &Ctx, host: &str, busy: usize) -> serde_json::Value {
 }
 
 /// The keys of config.toml the app reads and sets from its settings page (upstream server.ts SETTABLE).
-const SETTABLE: [&str; 12] =
-    ["clis", "autonomy", "routines", "host", "idle", "judge", "resources", "notify_prefs", "commands", "media_days", "mcp_servers", "fleet"];
+const SETTABLE: [&str; 13] =
+    ["clis", "autonomy", "routines", "host", "idle", "judge", "resources", "notify_prefs", "commands", "media_days", "mcp_servers", "fleet", "github"];
 
 /// An agent's title and one-line description from the `# Title — about` heading of its profile.md.
 fn agent_role(ctx: &Ctx, id: &str) -> (Option<String>, Option<String>) {
@@ -220,9 +220,17 @@ pub fn settings_view(ctx: &Ctx) -> serde_json::Value {
         })
         .collect();
     let max_parallel = doc.get("host").and_then(|h| h.get("max_parallel")).and_then(|v| v.as_integer());
+    let gh_repos = crate::prs::configured_pr_repos(ctx);
+    let gh_merge = crate::prs::default_merge_method(ctx);
     json!({
         "current": current,
-        "effective": { "agents": agents, "autonomy": level, "routines": routines, "max_parallel": max_parallel },
+        "effective": {
+            "agents": agents,
+            "autonomy": level,
+            "routines": routines,
+            "max_parallel": max_parallel,
+            "github": { "repos": gh_repos, "default_merge_method": gh_merge },
+        },
         // this agent runs GitHub Copilot only
         "options": { "clis": [["copilot"]], "autonomy": ["onboarding", "assisted", "autonomous"] },
     })

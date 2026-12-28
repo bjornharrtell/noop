@@ -142,17 +142,69 @@ async fn tasks_and_channels() {
     assert_eq!(s, 200);
     let (s, _) = t.machine("POST", "/api/tasks/cancel", Some(json!({ "id": "T-0001" }))).await;
     assert_eq!(s, 403, "owner-only");
-    let (s, r) = t.call("POST", "/api/tasks/rename", Some(&session), Some(json!({ "id": "T-0001", "title": "  new\n title " }))).await;
-    assert_eq!((s, r["title"].as_str()), (200, Some("new title")));
-    let (s, _) = t.call("POST", "/api/tasks/rename", Some(&session), Some(json!({ "id": "T-0001", "title": " " }))).await;
-    assert_eq!(s, 400);
-    let (s, _) = t.machine("POST", "/api/tasks/rename", Some(json!({ "id": "T-0001", "title": "x" }))).await;
-    assert_eq!(s, 403, "owner-only");
     let (_, r) = t.machine("GET", "/api/host/inbox?after=0", None).await;
     let types: Vec<&str> = r["items"].as_array().unwrap().iter().filter_map(|i| i["type"].as_str()).collect();
-    assert_eq!(types, ["message", "cancel", "channel", "op"]);
+    assert_eq!(types, ["message", "cancel", "channel"]);
     assert_eq!(r["items"][2], json!({ "seq": r["items"][2]["seq"], "type": "channel", "slug": "rel", "archived": true }));
     let _: Value = r;
+}
+
+#[tokio::test]
+async fn prs_routes_and_settings_filter() {
+    let t = T::new();
+    let (session, _) = t.sign_in().await;
+    let (s, v) = t.call("GET", "/api/prs", Some(&session), None).await;
+    assert_eq!((s, v["items"].as_array().unwrap().len()), (200, 0));
+
+    // machine pushes snapshot, owner reads it
+    let snap = json!({
+        "items": [
+            { "id": "a/b#1", "repo": "a/b", "number": 1 },
+            { "id": "c/d#2", "repo": "c/d", "number": 2 }
+        ],
+        "repos": ["a/b", "c/d"],
+        "repoUpdatedAt": { "a/b": "2026-12-28T00:00:00Z", "c/d": "2026-12-28T00:00:00Z" },
+        "updatedAt": "2026-12-28T00:00:00Z",
+        "ops": []
+    });
+    let (s, _) = t.call("PUT", "/api/host/prs", Some(&session), Some(snap.clone())).await;
+    assert_eq!(s, 403, "machine-only");
+    let (s, _) = t.machine("PUT", "/api/host/prs", Some(snap)).await;
+    assert_eq!(s, 200);
+    let (_, v) = t.call("GET", "/api/prs", Some(&session), None).await;
+    assert_eq!(v["items"].as_array().unwrap().len(), 2);
+
+    // removing a repo in PUT /api/settings immediately filters the cached PRs
+    let (s, v) = t.call("PUT", "/api/settings", Some(&session), Some(json!({ "github": { "repos": ["A/B"], "default_merge_method": "rebase" } }))).await;
+    assert_eq!(s, 200);
+    assert_eq!(v["effective"]["github"]["repos"], json!(["a/b"]));
+    assert_eq!(v["effective"]["github"]["default_merge_method"], "rebase");
+    let (_, v) = t.call("GET", "/api/prs", Some(&session), None).await;
+    assert_eq!(v["items"].as_array().unwrap().len(), 1);
+    assert_eq!(v["items"][0]["id"], "a/b#1");
+    assert!(v["repoUpdatedAt"].get("c/d").is_none());
+
+    // owner actions enqueue inbox items; invalid inputs get 400 and machines get 403
+    let (s, _) = t.call("POST", "/api/prs/refresh", Some(&session), Some(json!({ "force": true, "repo": "a/b" }))).await;
+    assert_eq!(s, 200);
+    let (s, _) = t.call("POST", "/api/prs/detail", Some(&session), Some(json!({ "repo": "a/b", "number": 1 }))).await;
+    assert_eq!(s, 200);
+    let (s, r) = t.call("POST", "/api/prs/merge", Some(&session), Some(json!({ "repo": "a/b", "number": 1, "headSha": "deadbeef", "method": "squash", "deleteBranch": true }))).await;
+    assert_eq!(s, 200);
+    assert!(r["opId"].as_str().unwrap().starts_with("merge:a/b#1:"));
+    let (s, _) = t.call("POST", "/api/prs/merge", Some(&session), Some(json!({ "repo": "a/b", "number": 1, "headSha": "not-sha" }))).await;
+    assert_eq!(s, 400);
+    let (s, _) = t.call("POST", "/api/prs/title", Some(&session), Some(json!({ "repo": "a/b", "number": 1, "title": "Fix bug" }))).await;
+    assert_eq!(s, 200);
+    let (s, _) = t.call("POST", "/api/prs/override", Some(&session), Some(json!({ "repo": "a/b", "number": 1, "status": "approved", "reason": "lgtm" }))).await;
+    assert_eq!(s, 200);
+    let (s, _) = t.call("POST", "/api/prs/action", Some(&session), Some(json!({ "repo": "a/b", "number": 1, "action": "fix_ci", "note": "check logs" }))).await;
+    assert_eq!(s, 200);
+    let (s, _) = t.machine("POST", "/api/prs/merge", Some(json!({ "repo": "a/b", "number": 1, "headSha": "deadbeef" }))).await;
+    assert_eq!(s, 403);
+    let (_, inbox) = t.machine("GET", "/api/host/inbox?after=0", None).await;
+    let types: Vec<&str> = inbox["items"].as_array().unwrap().iter().filter_map(|i| i["type"].as_str()).collect();
+    assert_eq!(types, ["settings", "pr_refresh", "pr_detail", "pr_merge", "pr_title", "pr_override", "pr_action"]);
 }
 
 #[tokio::test]

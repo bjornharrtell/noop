@@ -8,8 +8,8 @@ from `NOOP_WEB_DIR`. Owners open the server's address in a browser (and can add 
 desktop or mobile app is built or installed. Machines ("workers") run the machine program and only call the server.
 
 ```bash
-app/build-web.sh                      # needs NSH; writes app/dist/web/noop
-NOOP_WEB_DIR=app/dist/web/noop ...    # the server serves it at /
+scripts/build-web.sh                  # needs NSH; writes dist/web/noop
+NOOP_WEB_DIR=dist/web/noop ...        # the server serves it at /
 ```
 
 | Crate | What |
@@ -260,6 +260,30 @@ Insights (b855bb8, fa1d88e) was ported in 0.1.35.
 
 Not ported: capability tags, merging or pushing in listed repos, PR status in chat, showing a saved secret,
 Slack, and the AI-account features. The merged web app has controls for some of these that this server does not answer.
+
+## Added in 0.1.39
+
+- Merged upstream through `53c0956` (123 commits: new repository layout with `App.tsx` + `src/` + `backend/`, Liquid
+  Glass UI overhaul, Pull Requests decision workspace, NSH `v0.11.1`). All three fork client patches (`src/web/sw.js`,
+  `src/web/host.js`, `App.tsx` mobile menu button) preserved; `.github/workflows/server-release.yml` updated to
+  `v0.11.1` and `scripts/build-web.sh`.
+- Pull Requests workspace backend (`prs.rs` + `/api/prs*`, `/api/host/prs`, `$prs` WebSocket frames, `[github]`
+  settings sync): batched GraphQL fetch across configured repos (`[github].repos` or `memory/projects.md`), review
+  ledger and risk parsing, on-demand detail hydration, owner merge (`--match-head-commit`, auto-withdraws pure merge
+  cards), title editing, owner review override, and agent action dispatch (`resolve_conflict`, `followup_stale`,
+  `review`, `fix_ci`, `custom`).
+- Removed task rename (`/api/tasks/rename`, `rename_task`) after upstream killed the experiment (`d62eb8c`).
+- Prompt budgets widened (`policies/` 26k keeping `autonomy.md` last, `memory/` 28k keeping `principles.md` last;
+  `1999942`, `812a892`).
+- Workspaces resolve `owner/name` (by `origin` URL) and unique bare repo names under `[resources].work_dirs`
+  (`c63fbb8`, `1cb9628`), reusing empty leftover folders and avoiding worktree instructions on fallback folders.
+- Decision withdrawal (`noop withdraw D-0001 "<reason>"`; `f5d1135`): closes open cards as withdrawn, requeues
+  blocked tasks without opening gates, and posts withdrawn events (kept in channel digests). `noop decide` refuses to
+  run when `NOOP_AGENT` is set and posts CLI answers to the hub timeline (`00050e9`).
+- Scheduler & runner hardening: verify claim ownership after commit (`360c826`), skip failed claims within the tick
+  (capped at 2; `385e100`), classify `API Error: Connection dropped` as a model outage (`581422e`), give each Copilot
+  run `NOOP_AGENT=1` and its own `TMPDIR` cleaned on exit (`def4307`), and rotate overflowing proposal batches (>9
+  items) fairly across closed cards (`f69b6d4`).
 
 ## Added in 0.1.38
 

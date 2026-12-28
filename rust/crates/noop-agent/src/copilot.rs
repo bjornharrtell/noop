@@ -86,6 +86,25 @@ impl crate::work::Agent for Copilot {
     }
 }
 
+/// Per-run temporary directory, removed when the run finishes or is dropped (upstream def4307, #720).
+struct RunTmp(PathBuf);
+
+impl RunTmp {
+    fn new() -> Option<Self> {
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("noop-task-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).ok()?;
+        Some(Self(dir))
+    }
+}
+
+impl Drop for RunTmp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Run one prompt in `cwd` and return the assistant's answer.
 pub async fn run(prompt: &str, cwd: &Path, model: Option<&str>, timeout: Duration) -> Result<Outcome, String> {
     let program = copilot_cli()?;
@@ -93,9 +112,21 @@ pub async fn run(prompt: &str, cwd: &Path, model: Option<&str>, timeout: Duratio
     if !cwd.is_dir() {
         std::fs::create_dir_all(cwd).map_err(|e| format!("cannot create the working directory {}: {e}", cwd.display()))?;
     }
+    let tmp = RunTmp::new();
+    let mut env: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
+        .filter(|(k, _)| k != "NOOP_AGENT" && !(tmp.is_some() && (k == "TMPDIR" || k == "TMP" || k == "TEMP")))
+        .collect();
+    // marks agent runs so `noop decide` refuses to approve its own card (upstream f5d1135, #702)
+    env.push(("NOOP_AGENT".into(), "1".into()));
+    if let Some(ref t) = tmp {
+        env.push(("TMPDIR".into(), t.0.as_os_str().to_os_string()));
+        env.push(("TMP".into(), t.0.as_os_str().to_os_string()));
+        env.push(("TEMP".into(), t.0.as_os_str().to_os_string()));
+    }
     let runtime = RuntimeConnection::SpawnedStdio(SpawnedProcessOptions {
         program: CliProgram::Path(program),
         working_directory: cwd.to_path_buf(),
+        env: Some(env),
         ..Default::default()
     });
     let client = Client::start(ClientOptions::new(ClientMode::CodingAgent).with_runtime(runtime))

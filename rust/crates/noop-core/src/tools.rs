@@ -446,7 +446,7 @@ pub fn channels_view(st: &dyn Store, now_ms: i64, limit: usize) -> Value {
 }
 
 /// A channel's digest: the main-chat messages about its tasks and cards, newest last. Task-thread chatter and the
-/// hub's own acks stay on the task page.
+/// hub's own acks stay on the task page, except the one that withdraws a card (without it the card still offers its options).
 pub fn channel_digest(events: Vec<Value>, refs: &[String], slug: &str, limit: usize) -> Vec<Value> {
     let want: HashSet<&str> = refs.iter().map(String::as_str).collect();
     let out: Vec<Value> = events
@@ -459,10 +459,12 @@ pub fn channel_digest(events: Vec<Value>, refs: &[String], slug: &str, limit: us
                 Some(c) => c == slug,
                 None => {
                     let r = e.get("ref").and_then(Value::as_str).unwrap_or("");
+                    let withdrawn = e.get("withdrawn").and_then(Value::as_str).is_some_and(|w| !w.is_empty());
                     !r.is_empty()
                         && want.contains(r)
-                        && !e.get("from").and_then(Value::as_str).unwrap_or("").starts_with("hub")
-                        && e.get("kind").and_then(Value::as_str) != Some("system")
+                        && (withdrawn
+                            || (!e.get("from").and_then(Value::as_str).unwrap_or("").starts_with("hub")
+                                && e.get("kind").and_then(Value::as_str) != Some("system")))
                 }
             }
         })

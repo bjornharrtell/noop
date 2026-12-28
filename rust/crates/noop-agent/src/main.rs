@@ -29,7 +29,7 @@ fn fail(msg: impl std::fmt::Display) -> ! {
     std::process::exit(1);
 }
 
-const USAGE: &str = "usage: noop <init <server url> --token <machine key> | seed | pull | commit -m <message> | ask <prompt> | work [--once] | watch [--once] | serve | decide <D-0001> <answer> | install-service [--now] | uninstall-service | self-update [--force] | status | security | learn [--full] | version>";
+const USAGE: &str = "usage: noop <init <server url> --token <machine key> | seed | pull | commit -m <message> | ask <prompt> | work [--once] | watch [--once] | serve | decide <D-0001> <answer> | withdraw <D-0001> <reason> | install-service [--now] | uninstall-service | self-update [--force] | status | security | learn [--full] | version>";
 
 #[tokio::main]
 async fn main() {
@@ -190,18 +190,61 @@ async fn main() {
             Err(e) => fail(e),
         },
         Some("decide") => {
-            // answering from a shell until the app has a route for it
+            // an agent run must never answer its own card (upstream f5d1135, #702)
+            if std::env::var("NOOP_AGENT").is_ok() {
+                fail("noop decide is for the owner, not an agent run");
+            }
             let (Some(id), Some(answer)) = (args.get(1), args.get(2)) else {
                 fail("usage: noop decide <D-0001> <answer>")
             };
             let c = ctx(&home);
             let who = std::env::var("SUDO_USER").unwrap_or_else(|_| hostname());
             match noop_agent::decisions::answer(&c, id, answer, &format!("owner ({who})"), "") {
-                Ok(true) => match noop_agent::commit(&c, &format!("answer {id}")).await {
-                    Ok(_) => println!("answered {id}: {answer}"),
-                    Err(e) => fail(e),
-                },
+                Ok(true) => {
+                    if let Err(e) = noop_agent::commit(&c, &format!("answer {id}")).await {
+                        fail(e)
+                    }
+                    // post the CLI answer to the hub timeline (upstream 00050e9, #654)
+                    let event = serde_json::json!({
+                        "id": format!("decide-{id}-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)),
+                        "from": "owner",
+                        "kind": "notice",
+                        "ref": id,
+                        "text": format!("{id}: {answer}"),
+                    });
+                    let _ = c.call("POST", "/api/events", Some(event)).await;
+                    println!("answered {id}: {answer}");
+                }
                 Ok(false) => fail(format!("{id} is not open")),
+                Err(e) => fail(e),
+            }
+        }
+        Some("withdraw") => {
+            let Some(id) = args.get(1) else {
+                fail("usage: noop withdraw <D-0001> <one-line reason>")
+            };
+            let reason = args[2..].join(" ");
+            if reason.trim().is_empty() {
+                fail("usage: noop withdraw <D-0001> <one-line reason>")
+            }
+            let c = ctx(&home);
+            let host = hostname();
+            if let Err(e) = noop_agent::pull(&c).await {
+                fail(e)
+            }
+            match noop_agent::decisions::withdraw(&c, id, &reason) {
+                Ok(woken) => {
+                    noop_agent::work::journal(&c, &host, &format!("↩️ {id} withdrawn: {}", reason.trim()));
+                    if let Err(e) = noop_agent::commit(&c, &format!("[{host}] withdraw {id}")).await {
+                        fail(e)
+                    }
+                    let _ = noop_agent::decisions::announce_withdrawn(&c, &host, id, reason.trim()).await;
+                    if woken.is_empty() {
+                        println!("withdrew {id}: {}", reason.trim());
+                    } else {
+                        println!("withdrew {id} (requeued {}): {}", woken.join(", "), reason.trim());
+                    }
+                }
                 Err(e) => fail(e),
             }
         }
@@ -343,6 +386,12 @@ async fn report_forever(c: &noop_agent::Ctx, host: &str) {
             }
             Ok(None) => {}
             Err(e) => eprintln!("heartbeat: {e}"),
+        }
+        // refresh the Pull Requests workspace snapshot every 10 minutes on the primary machine
+        if noop_agent::heartbeat::is_primary(c, host) && noop_agent::prs::should_auto_refresh(c) {
+            if let Err(e) = noop_agent::prs::refresh(c, false, None).await {
+                eprintln!("prs: {e}");
+            }
         }
         tokio::time::sleep(std::time::Duration::from_secs(60)).await;
     }

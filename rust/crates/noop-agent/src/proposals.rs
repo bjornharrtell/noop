@@ -167,12 +167,40 @@ pub struct Batch {
     pub lines: Vec<String>,
 }
 
+/// When rebuilding an overflowing proposal card (>9 items), record the latest time each task was offered in a closed
+/// proposal card so unseen and least-recently-offered tasks get their turn (upstream f69b6d4, #743).
+fn last_offered_times(ctx: &Ctx) -> BTreeMap<String, i64> {
+    let mut out = BTreeMap::new();
+    let Ok(rd) = std::fs::read_dir(ctx.mirror().join("decisions/closed")) else { return out };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if !name.starts_with("P-") || !name.ends_with(".md") {
+            continue;
+        }
+        let Ok(doc) = read_doc(&e.path()) else { continue };
+        let at = doc
+            .meta
+            .get("created")
+            .and_then(|s| crate::supervisor::parse_stamp(s))
+            .or_else(|| doc.meta.get("answered").and_then(|s| crate::supervisor::parse_stamp(s)))
+            .unwrap_or(1);
+        for tid in doc.meta.get("items").map(|s| s.split(',')).into_iter().flatten().map(str::trim).filter(|s| !s.is_empty()) {
+            let entry = out.entry(tid.to_string()).or_insert(0);
+            if at > *entry {
+                *entry = at;
+            }
+        }
+    }
+    out
+}
+
 /// Gather proposed tasks into one card. A first batch waits until the oldest proposal is 15 minutes old or five have
 /// arrived, so a burst becomes one question. An open batch is rebuilt only when its tasks left `tasks/proposed` or new
 /// ones arrived, and at most every `renotify_hours` (3), so the owner is not asked again and again.
 pub fn propose_batch(ctx: &Ctx, host: &str, now_ms: i64) -> Result<Option<Batch>, String> {
     let all = proposed(ctx);
     let ms = |m: &BTreeMap<String, String>, k: &str| m.get(k).and_then(|s| crate::supervisor::parse_stamp(s));
+    let mut replaced_listed: Vec<String> = Vec::new();
     if let Some((path, doc)) = open_batch(ctx) {
         let listed: Vec<String> = doc.meta.get("items").map(|s| s.split(',').map(String::from).filter(|s| !s.is_empty()).collect()).unwrap_or_default();
         let stale = listed.iter().any(|t| !all.iter().any(|(id, _)| id == t));
@@ -186,6 +214,7 @@ pub fn propose_batch(ctx: &Ctx, host: &str, now_ms: i64) -> Result<Option<Batch>
         if alive && age < hours * 3_600_000 {
             return Ok(None);
         }
+        replaced_listed = listed;
         close_batch(ctx, &path, &doc, if all.is_empty() { "superseded (nothing left)" } else { "superseded (rebuilt)" }, "system")?;
     }
     if all.is_empty() {
@@ -193,7 +222,7 @@ pub fn propose_batch(ctx: &Ctx, host: &str, now_ms: i64) -> Result<Option<Batch>
     }
     let oldest = all.iter().filter_map(|(_, m)| ms(m, "created")).min().unwrap_or(0);
     let wait = autonomy(ctx).and_then(|a| a.get("batch_minutes")?.as_integer()).unwrap_or(15) * 60_000;
-    if open_batch(ctx).is_none() && now_ms - oldest < wait && all.len() < 5 {
+    if replaced_listed.is_empty() && now_ms - oldest < wait && all.len() < 5 {
         return Ok(None);
     }
     let mut items = all;
@@ -202,7 +231,23 @@ pub fn propose_batch(ctx: &Ctx, host: &str, now_ms: i64) -> Result<Option<Batch>
         Some("low") => 2,
         _ => 1,
     };
-    items.sort_by(|a, b| rank(&a.1).cmp(&rank(&b.1)).then(a.0.cmp(&b.0)));
+    let unlisted_count = items.iter().filter(|(id, _)| !replaced_listed.contains(id)).count();
+    if !replaced_listed.is_empty() && unlisted_count > 9 {
+        let offered = last_offered_times(ctx);
+        items.sort_by(|a, b| {
+            let oa = offered.get(&a.0).copied().unwrap_or(0);
+            let ob = offered.get(&b.0).copied().unwrap_or(0);
+            oa.cmp(&ob).then_with(|| rank(&a.1).cmp(&rank(&b.1))).then_with(|| a.0.cmp(&b.0))
+        });
+    } else if !replaced_listed.is_empty() && items.len() > 9 {
+        items.sort_by(|a, b| {
+            let la = usize::from(replaced_listed.contains(&a.0));
+            let lb = usize::from(replaced_listed.contains(&b.0));
+            la.cmp(&lb).then_with(|| rank(&a.1).cmp(&rank(&b.1))).then_with(|| a.0.cmp(&b.0))
+        });
+    } else {
+        items.sort_by(|a, b| rank(&a.1).cmp(&rank(&b.1)).then(a.0.cmp(&b.0)));
+    }
     items.truncate(9);
     let id = next_batch_id(ctx);
     let lines: Vec<String> = items
@@ -389,6 +434,36 @@ mod tests {
         assert!(c.mirror().join(format!("tasks/rejected/{}.md", ids[0])).is_file());
         assert!(c.mirror().join("decisions/closed/P-0001.md").is_file());
         assert_eq!(propose_batch(&c, "m1", now + 30 * 60_000).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&c.home);
+    }
+
+    #[test]
+    fn twenty_proposals_all_get_a_turn_across_three_cards() {
+        let c = ctx("rotate");
+        for i in 1..=20 {
+            let id = format!("T-{i:04}");
+            let mut m = BTreeMap::new();
+            m.insert("id".into(), id.clone());
+            m.insert("title".into(), format!("Task {i}"));
+            m.insert("priority".into(), if i <= 18 { "normal" } else { "low" }.into());
+            m.insert("created".into(), "2026-12-01T00:00:00Z".into());
+            write_doc(&c.mirror().join(format!("tasks/proposed/{id}.md")), &m, "body").unwrap();
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let base = crate::supervisor::parse_stamp("2026-12-01T01:00:00Z").unwrap();
+        for round in 0..3 {
+            let b = propose_batch(&c, "m1", base + round * 4 * 3_600_000).unwrap().expect("card");
+            // backdate card created stamp so the next round rebuilds
+            let p = card_path(&c, "open", &b.id);
+            let mut d = read_doc(&p).unwrap();
+            let stamp = format!("2026-12-01T{:02}:00:00Z", 1 + round * 4);
+            d.meta.insert("created".into(), stamp);
+            for tid in d.meta["items"].split(',') {
+                seen.insert(tid.to_string());
+            }
+            write_doc(&p, &d.meta, &d.body).unwrap();
+        }
+        assert_eq!(seen.len(), 20, "all 20 proposals offered in 3 cards: {seen:?}");
         let _ = std::fs::remove_dir_all(&c.home);
     }
 }

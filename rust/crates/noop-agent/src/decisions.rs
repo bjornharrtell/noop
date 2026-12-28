@@ -166,6 +166,81 @@ pub fn answer(ctx: &Ctx, id: &str, answer: &str, by: &str, note: &str) -> Result
     Ok(true)
 }
 
+/// Withdraw an open decision card that nobody needs to answer any more (upstream f5d1135, #702).
+/// Never sets `gate_override`; refuses proposal batches, supervisor stall cards and already closed cards.
+/// Returns the task ids requeued, or `Err` explaining why withdrawal was refused.
+pub fn withdraw(ctx: &Ctx, id: &str, reason: &str) -> Result<Vec<String>, String> {
+    let reason = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+    let reason: String = reason.chars().take(300).collect();
+    if reason.is_empty() {
+        return Err("withdrawal requires a one-line reason".into());
+    }
+    if !id.starts_with("D-") {
+        return Err(format!("{id}: only decision cards (D-####) can be withdrawn"));
+    }
+    let path = dir(ctx, "open").join(format!("{id}.md"));
+    if !path.is_file() {
+        return Err(format!("{id} is not open"));
+    }
+    let doc = read_doc(&path)?;
+    if doc.meta.contains_key("supervisor_cause") {
+        return Err(format!("{id} is a supervisor stall card and stays with the owner"));
+    }
+    if doc.meta.get("kind").is_some_and(|k| matches!(k.as_str(), "proposals" | "menu" | "slack" | "discord")) {
+        return Err(format!("{id} can only be closed by the owner"));
+    }
+    let mut meta = doc.meta.clone();
+    meta.insert("status".into(), "withdrawn".into());
+    meta.insert("answered_by".into(), "system".into());
+    meta.insert("answered".into(), crate::work::today());
+    meta.insert("withdrawn_reason".into(), reason.clone());
+    meta.remove("answer");
+    meta.remove("gate_override");
+    let body = format!("{}\n## Withdrawn (system)\n{reason}\n", doc.body.trim_end());
+    write_doc(&dir(ctx, "closed").join(format!("{id}.md")), &meta, &body)?;
+    std::fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+
+    let mut woken = Vec::new();
+    for task in card_tasks(&doc.meta) {
+        let blocked = ctx.mirror().join(format!("tasks/blocked/{task}.md"));
+        if !blocked.is_file() {
+            continue;
+        }
+        let tdoc = read_doc(&blocked)?;
+        let mut tmeta = tdoc.meta.clone();
+        tmeta.remove("blocked_on");
+        tmeta.remove("decision");
+        tmeta.remove("status");
+        tmeta.remove("gate_override");
+        let tbody = format!(
+            "{}\n\n## Decision {id} withdrawn\n{reason}\nContinue or close the task accordingly.\n",
+            tdoc.body.trim_end()
+        );
+        write_doc(&ctx.mirror().join(format!("tasks/inbox/{task}.md")), &tmeta, &tbody)?;
+        std::fs::remove_file(&blocked).map_err(|e| format!("{}: {e}", blocked.display()))?;
+        woken.push(task);
+    }
+    Ok(woken)
+}
+
+/// Tell the chat timeline (and any channel digest) that card `id` was withdrawn so its options disable.
+pub async fn announce_withdrawn(ctx: &Ctx, host: &str, id: &str, reason: &str) -> Result<(), String> {
+    let event = serde_json::json!({
+        "id": format!("withdraw-{id}"),
+        "from": host,
+        "kind": "system",
+        "ref": id,
+        "text": format!("Withdrawn {id}: {reason}"),
+        "withdrawn": reason,
+    });
+    let (code, _) = ctx.call("POST", "/api/events", Some(event)).await?;
+    if code == 200 {
+        Ok(())
+    } else {
+        Err(format!("event: server answered {code}"))
+    }
+}
+
 /// The tasks a card holds: `tasks` (comma-separated) when present, else `task`.
 pub fn card_tasks(meta: &BTreeMap<String, String>) -> Vec<String> {
     let list = meta.get("tasks").filter(|s| !s.trim().is_empty()).or_else(|| meta.get("task")).cloned().unwrap_or_default();
@@ -219,7 +294,7 @@ pub const PROMPT_NOTE: &str = "If you cannot finish without the owner choosing (
 or a real product choice), first do all the work that does not depend on the answer, then end your answer with a fenced block whose \
 info string is `decision`, holding JSON like {\"question\": \"<one short sentence>\", \"options\": [\"A: ...\", \"B: ...\"], \
 \"recommendation\": \"A\", \"context\": \"<what the owner needs to know to choose>\"}. The task waits for the answer and then runs \
-again. Do not ask about things you can decide yourself.";
+again. Do not ask about things you can decide yourself. If an open decision card is no longer needed, withdraw it with `noop withdraw D-0001 \"<one-line reason>\"`.";
 
 /// A question a run ended with.
 #[derive(Debug, PartialEq)]
@@ -418,5 +493,42 @@ mod chosen_tests {
         assert!(chosen_options(o, "A,C").ends_with("> A: do not accept\n> C: ask again\n"));
         assert_eq!(chosen_options(o, "wait until Monday"), "");
         assert_eq!(chosen_options("", "A"), "");
+    }
+
+    #[test]
+    fn withdrawing_closes_card_and_requeues_task_without_gate_override() {
+        let d = std::env::temp_dir().join(format!("noop-withdraw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let ctx = crate::Ctx::new("http://x", "k", &d);
+        let mut tmeta = std::collections::BTreeMap::new();
+        tmeta.insert("id".into(), "T-0001".into());
+        tmeta.insert("title".into(), "Merge PR #5".into());
+        tmeta.insert("blocked_on".into(), "D-0001".into());
+        tmeta.insert("gate_override".into(), "merge".into());
+        crate::work::write_doc(&ctx.mirror().join("tasks/blocked/T-0001.md"), &tmeta, "body").unwrap();
+        let mut cmeta = std::collections::BTreeMap::new();
+        cmeta.insert("id".into(), "D-0001".into());
+        cmeta.insert("task".into(), "T-0001".into());
+        cmeta.insert("question".into(), "Merge PR #5?".into());
+        cmeta.insert("options".into(), "A: yes | B: no".into());
+        crate::work::write_doc(&ctx.mirror().join("decisions/open/D-0001.md"), &cmeta, "ctx").unwrap();
+
+        let woken = super::withdraw(&ctx, "D-0001", "PR #5 was already merged").unwrap();
+        assert_eq!(woken, vec!["T-0001"]);
+        assert!(!ctx.mirror().join("decisions/open/D-0001.md").exists());
+        let closed = crate::work::read_doc(&ctx.mirror().join("decisions/closed/D-0001.md")).unwrap();
+        assert_eq!(closed.meta.get("status").map(String::as_str), Some("withdrawn"));
+        assert_eq!(closed.meta.get("answered_by").map(String::as_str), Some("system"));
+        assert!(!closed.meta.contains_key("answer"));
+        let inbox = crate::work::read_doc(&ctx.mirror().join("tasks/inbox/T-0001.md")).unwrap();
+        assert!(!inbox.meta.contains_key("gate_override"));
+        assert!(inbox.body.contains("PR #5 was already merged"));
+        // cannot withdraw again or withdraw a stall card
+        assert!(super::withdraw(&ctx, "D-0001", "again").is_err());
+        cmeta.insert("id".into(), "D-0002".into());
+        cmeta.insert("supervisor_cause".into(), "no-card".into());
+        crate::work::write_doc(&ctx.mirror().join("decisions/open/D-0002.md"), &cmeta, "ctx").unwrap();
+        assert!(super::withdraw(&ctx, "D-0002", "nope").is_err());
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

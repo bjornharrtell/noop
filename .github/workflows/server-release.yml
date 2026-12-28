@@ -18,7 +18,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  NSH_REF: v0.10.0 # the NSH the merged client is built and tested with
+  NSH_REF: v0.11.1 # the NSH the merged client is built and tested with
 
 defaults:
   run:
@@ -80,10 +80,10 @@ jobs:
       - name: Package
         run: |
           # Settings › Version shows the release the app was built for.
-          [ "$GITHUB_REF_TYPE" != tag ] || printf 'export const CLIENT_VERSION = "%s";\n' "${GITHUB_REF_NAME#server-v}" > app/version.ts
-          app/build-web.sh --build "$GITHUB_RUN_NUMBER"
+          [ "$GITHUB_REF_TYPE" != tag ] || printf 'export const CLIENT_VERSION = "%s";\n' "${GITHUB_REF_NAME#server-v}" > src/state/version.ts
+          scripts/build-web.sh --build "$GITHUB_RUN_NUMBER"
           mkdir -p assets
-          tar -czf assets/noop-web.tar.gz -C app/dist/web/noop .
+          tar -czf assets/noop-web.tar.gz -C dist/web/noop .
           ls -l assets
       - uses: actions/upload-artifact@v4
         with:
