@@ -1,10 +1,10 @@
 #!/usr/bin/env bun
-// The demo hub (app/demo.ts) over real HTTP and WebSocket, for local development of the app's network path.
+// The demo hub (src/state/demo.ts) over real HTTP and WebSocket, for local development of the app's network path.
 //   bun scripts/demo-server.ts [--port 8790] [--lang zh]
 // Then sign in to http://localhost:8790 with any email, code DEMO2026 and 2FA 000000. State lives in memory only.
 import { parseArgs } from "util";
 
-// app/i18n.ts reads its language from an NSH signal; outside the runtime a plain cell stands in for it.
+// src/state/i18n.ts reads its language from an NSH signal; outside the runtime a plain cell stands in for it.
 Bun.plugin({
   name: "nsh-signal",
   setup(build) {
@@ -21,9 +21,9 @@ Bun.plugin({
 });
 
 const { values } = parseArgs({ args: Bun.argv.slice(2), options: { port: { type: "string", default: "8790" }, lang: { type: "string", default: "en" } } });
-const { lang } = await import("../app/i18n.ts");
+const { lang } = await import("../src/state/i18n.ts");
 if (values.lang === "zh") lang.set("zh");
-const { createDemoHub, DEMO_CODE, DEMO_TOTP } = await import("../app/demo.ts");
+const { createDemoHub, DEMO_CODE, DEMO_TOTP } = await import("../src/state/demo.ts");
 const hub = createDemoHub();
 
 const cors = { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "Authorization, Content-Type", "Access-Control-Allow-Methods": "GET, POST, PUT, OPTIONS" };

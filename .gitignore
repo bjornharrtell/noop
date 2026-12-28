@@ -3,6 +3,7 @@ config.local.toml
 .env
 logs/
 .nsh/
+dist/
 node_modules/
 .wrangler/
 .claude/

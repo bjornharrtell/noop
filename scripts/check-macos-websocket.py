@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import shutil
 import socket
 import subprocess
 import sys
@@ -13,7 +14,8 @@ import time
 def check(package, work):
     info = plistlib.loads((package / "Contents/Info.plist").read_bytes())
     executable = package / "Contents/MacOS" / info["CFBundleExecutable"]
-    resources = work / "nsh"
+    contents = work / "Check.app/Contents"
+    (contents / "MacOS").mkdir(parents=True)
     with socket.socket() as server:
         server.bind(("127.0.0.1", 0))
         server.listen()
@@ -31,12 +33,14 @@ ws.onclose = () => console.log("NOOP_TLS_CLOSE_OK");
             "id": "dev.noop.websocket-check",
             "capabilities": {"network": {"hosts": ["127.0.0.1"]}},
         }))
-        subprocess.run(["nsh", "build", str(entry), "-o", str(resources)], cwd=work, check=True)
+        subprocess.run(["nsh", "build", str(entry), "-o", str(contents / "Resources/nsh")], cwd=work, check=True)
+        # A packaged runner reads its own bundle's Resources/nsh, and no longer NSH_APP_DIR (NSH 0.11).
+        runner_path = shutil.copy2(executable, contents / "MacOS" / executable.name)
         log = work / "runner.log"
         with log.open("wb") as output:
-            runner = subprocess.Popen([executable],
+            runner = subprocess.Popen([runner_path],
                                       stdout=output, stderr=subprocess.STDOUT,
-                                      env={**os.environ, "RUST_LOG": "info", "NSH_APP_DIR": str(resources)})
+                                      env={**os.environ, "RUST_LOG": "info"})
             try:
                 with server.accept()[0] as peer:
                     peer.settimeout(15)

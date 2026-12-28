@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument('--app', type=Path, default=Path('app'))
+parser.add_argument('--app', type=Path, default=Path('src/state'), help='the directory of version.ts')
 parser.add_argument('--config', type=Path, default=Path('nsh.json'))
 parser.add_argument('--version', required=True)
 parser.add_argument('--build', type=int, required=True)

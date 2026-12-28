@@ -1,6 +1,6 @@
 // The Noop Worker, deployed by the "Deploy to Cloudflare" button.
 // `npm run build` (build.mjs) downloads the latest Noop release into ./noop: the Worker source and the web client.
-// Keep the bindings in step with cloud/wrangler.toml (test/deploy-cloudflare.test.ts checks it).
+// Keep the bindings in step with backend/cloud/wrangler.toml (backend/test/deploy-cloudflare.spec.ts checks it).
 {
   "name": "noop",
   "main": "noop/cloud/src/index.ts",

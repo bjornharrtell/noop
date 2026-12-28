@@ -1,6 +1,6 @@
 # Packages the client apps. A tag `vX.Y.Z` publishes them as a GitHub release; pull requests touching this and
 # running it by hand only build them (workflow artifacts). Asset names carry no version, so
-# `releases/latest/download/<asset>`, which install-client.sh, install-client.ps1 and src/webclient.ts use, always resolves.
+# `releases/latest/download/<asset>`, which install-client.sh, install-client.ps1 and backend/src/webclient.ts use, always resolves.
 name: release
 on:
   push:
@@ -19,7 +19,7 @@ on:
       - install-client.sh
       - install-client.ps1
       - nsh.json
-      - app/build-web.sh
+      - scripts/build-web.sh
   workflow_dispatch:
 
 permissions:
@@ -30,8 +30,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # The NSH release Noop is packaged with: the repository variable NSH_VERSION (`v0.10.0`, `nightly`, or a commit to
-  # build from source), so switching needs no commit: `gh variable set NSH_VERSION -R huacnlee/noop -b v0.10.0`.
+  # The NSH release Noop is packaged with: the repository variable NSH_VERSION (`v0.11.1`, `nightly`, or a commit to
+  # build from source), so switching needs no commit: `gh variable set NSH_VERSION -R huacnlee/noop -b v0.11.1`.
   # A release tag reuses that release's prebuilt CLI and runtimes, so a release does not compile NSH.
   # Every job resolves it the same way, so all client runtimes and the OTA package share one commit.
   NSH_REF: ${{ vars.NSH_VERSION || 'nightly' }}
@@ -82,9 +82,9 @@ jobs:
           args=(--build "$GITHUB_RUN_NUMBER")
           [ "$GITHUB_REF_TYPE" != tag ] || args+=(--app-version "${GITHUB_REF_NAME#v}")
           # Settings › Version shows the release the app was built for.
-          [ "$GITHUB_REF_TYPE" != tag ] || printf 'export const CLIENT_VERSION = "%s";\n' "${GITHUB_REF_NAME#v}" > app/version.ts
+          [ "$GITHUB_REF_TYPE" != tag ] || printf 'export const CLIENT_VERSION = "%s";\n' "${GITHUB_REF_NAME#v}" > src/state/version.ts
           out="$RUNNER_TEMP/out"
-          mkdir -p assets
+          mkdir -p release
           if [ "$TARGET" = android ]; then
             if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
               keystore="$RUNNER_TEMP/release.jks"
@@ -97,9 +97,9 @@ jobs:
             fi
           fi
           if [ "$TARGET" = web ]; then
-            app/build-web.sh "${args[@]}"
-            tar -czf "assets/$ASSET" -C app/dist/web/noop .
-            ls -l assets
+            scripts/build-web.sh "${args[@]}"
+            tar -czf "release/$ASSET" -C dist/web/noop .
+            ls -l release
             exit 0
           fi
           [ "$TARGET.$CHANNEL" != windows.store ] || args+=(--format msix)
@@ -107,20 +107,20 @@ jobs:
           [ "$TARGET" != macos ] || args+=(--sign -)
           nsh package --target "$TARGET" -o "$out" "${args[@]}"
           case "$TARGET" in
-            linux) mv "$out/Noop.tar.gz" "assets/$ASSET"; mv "$out"/Noop-*.tar.gz assets/ ;;
+            linux) mv "$out/Noop.tar.gz" "release/$ASSET"; mv "$out"/Noop-*.tar.gz release/ ;;
             windows)
-              if [ "$CHANNEL" = store ]; then mv "$out/Noop.msix" "assets/$ASSET"
-              else mv "$out/Noop.zip" "assets/$ASSET"; mv "$out"/Noop-*.zip assets/; fi ;;
-            macos) ditto -c -k --keepParent "$out/Noop.app" "assets/$ASSET"; mv "$out"/Noop-*.tar.gz assets/ ;;
+              if [ "$CHANNEL" = store ]; then mv "$out/Noop.msix" "release/$ASSET"
+              else mv "$out/Noop.zip" "release/$ASSET"; mv "$out"/Noop-*.zip release/; fi ;;
+            macos) ditto -c -k --keepParent "$out/Noop.app" "release/$ASSET"; mv "$out"/Noop-*.tar.gz release/ ;;
             ios)
               executable=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$out/Noop.app/Info.plist")
               bash scripts/check-ios-sdk.sh "$out/Noop.app/$executable"
               # Unsigned: sign it with your own Apple ID to install it (Sideloadly, AltStore).
               mkdir "$out/Payload" && mv "$out/Noop.app" "$out/Payload/"
-              (cd "$out" && zip -qry - Payload) > "assets/$ASSET" ;;
-            android) mv "$out/Noop.apk" "assets/$ASSET" ;;
+              (cd "$out" && zip -qry - Payload) > "release/$ASSET" ;;
+            android) mv "$out/Noop.apk" "release/$ASSET" ;;
           esac
-          ls -l assets
+          ls -l release
 
       - name: Verify the macOS package
         if: matrix.target == 'macos'
@@ -128,7 +128,7 @@ jobs:
           ASSET: ${{ matrix.asset }}
         run: |
           app="$RUNNER_TEMP/verify/Noop.app"
-          ditto -x -k "assets/$ASSET" "$RUNNER_TEMP/verify"
+          ditto -x -k "release/$ASSET" "$RUNNER_TEMP/verify"
           executable=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")
           lipo "$app/Contents/MacOS/$executable" -verify_arch arm64
           codesign --verify --deep --strict "$app"
@@ -140,9 +140,9 @@ jobs:
           ASSET: ${{ matrix.asset }}
           INSTALLER: ${{ matrix.installer }}
         run: |
-          (cd assets && { command -v sha256sum > /dev/null && sha256sum "$ASSET" || shasum -a 256 "$ASSET"; } > sha256sums)
+          (cd release && { command -v sha256sum > /dev/null && sha256sum "$ASSET" || shasum -a 256 "$ASSET"; } > sha256sums)
           python=python3; command -v python3 > /dev/null || python=python
-          (cd assets && exec "$python" -m http.server 8765 > /dev/null 2>&1) &
+          (cd release && exec "$python" -m http.server 8765 > /dev/null 2>&1) &
           server=$!
           trap 'kill "$server" 2> /dev/null || true' EXIT
           sleep 2
@@ -160,7 +160,7 @@ jobs:
               test -x "$HOME/.local/bin/noop-client"
               grep -q "^Exec=$HOME/.local/share/noop-client/Noop" "$HOME/.local/share/applications/dev.noop.app.desktop" ;;
           esac
-          rm assets/sha256sums
+          rm release/sha256sums
 
       # Reuse this ARM runner and its nsh for Intel after packaging and testing the native app: the app's Rust
       # (nsh-extra) builds the Intel runner from source. The installer currently supports only Apple silicon; Intel
@@ -171,13 +171,13 @@ jobs:
           args=(--build "$GITHUB_RUN_NUMBER")
           [ "$GITHUB_REF_TYPE" != tag ] || args+=(--app-version "${GITHUB_REF_NAME#v}")
           out="$RUNNER_TEMP/out-x86_64"
-          mkdir -p assets-intel
+          mkdir -p release-intel
           # Name the processor: without --arch the CLI packages for the machine it runs on (arm64).
           nsh package --target macos --arch x86_64 --sign - -o "$out" "${args[@]}"
-          ditto -c -k --keepParent "$out/Noop.app" assets-intel/noop-macos-x86_64.zip
-          mv "$out"/Noop-*-macos-x86_64.tar.gz assets-intel/
+          ditto -c -k --keepParent "$out/Noop.app" release-intel/noop-macos-x86_64.zip
+          mv "$out"/Noop-*-macos-x86_64.tar.gz release-intel/
           app="$RUNNER_TEMP/verify-x86_64/Noop.app"
-          ditto -x -k assets-intel/noop-macos-x86_64.zip "$RUNNER_TEMP/verify-x86_64"
+          ditto -x -k release-intel/noop-macos-x86_64.zip "$RUNNER_TEMP/verify-x86_64"
           executable=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")
           # Report every Mach-O and the signature so a failed check says which file is wrong.
           find "$app/Contents/MacOS" -type f -exec file {} +
@@ -189,14 +189,14 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: noop-macos-x86_64.zip
-          path: assets-intel/
+          path: release-intel/
           if-no-files-found: error
           compression-level: 0
 
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}
-          path: assets/
+          path: release/
           if-no-files-found: error
           compression-level: 0
 
@@ -213,12 +213,12 @@ jobs:
           version: ${{ env.NSH_REF }}
       - uses: actions/download-artifact@v4
         with:
-          path: assets
+          path: release
           merge-multiple: true
       # Release file names are lowercase on every project (nsh names its OTA archives after the app, Noop-<version>-...).
       - name: Lowercase asset names
         run: |
-          cd assets
+          cd release
           for f in *; do l=$(printf '%s' "$f" | tr '[:upper:]' '[:lower:]'); [ "$f" = "$l" ] || mv "$f" "$l"; done
           ls -l
       # The release notes the desktop update window (nsh/updater promptForUpdate) shows: the release's own text when
@@ -247,25 +247,25 @@ jobs:
           NSH_STORE_PACKAGE_CERT: ${{ secrets.NSH_STORE_PACKAGE_CERT }}
         run: |
           version="${GITHUB_REF_NAME#v}"
-          printf 'export const CLIENT_VERSION = "%s";\n' "$version" > app/version.ts
+          printf 'export const CLIENT_VERSION = "%s";\n' "$version" > src/state/version.ts
           keys="$RUNNER_TEMP/keys"
           trap 'rm -rf "$keys"' EXIT
           (umask 077 && mkdir -p "$keys" && printf '%s\n' "$NSH_PACKAGE_KEY" > "$keys/release.secret")
           printf '%s\n' "$NSH_PACKAGE_CERT" > "$keys/release.cert"
           (nsh publish --key "$keys/release.secret" --cert "$keys/release.cert" \
-            --build "$GITHUB_RUN_NUMBER" --app-version "$version" -o "$GITHUB_WORKSPACE/assets/noop-$version.nshpkg")
+            --build "$GITHUB_RUN_NUMBER" --app-version "$version" -o "$GITHUB_WORKSPACE/release/noop-$version.nshpkg")
           # The Store bundle ID needs its own root-certified package certificate.
           test -n "$NSH_STORE_PACKAGE_CERT" || { echo "NSH_STORE_PACKAGE_CERT is required" >&2; exit 1; }
           printf '%s\n' "$NSH_STORE_PACKAGE_CERT" > "$keys/store.cert"
           python3 scripts/prepare-client-release.py --version "$version" --build "$GITHUB_RUN_NUMBER" --channel store
           (nsh publish --key "$keys/release.secret" --cert "$keys/store.cert" \
-            --build "$GITHUB_RUN_NUMBER" --app-version "$version" -o "$GITHUB_WORKSPACE/assets/noop-store-$version.nshpkg")
+            --build "$GITHUB_RUN_NUMBER" --app-version "$version" -o "$GITHUB_WORKSPACE/release/noop-store-$version.nshpkg")
           nsh update-manifest --entry . --out "$RUNNER_TEMP/store-manifest" \
-            --package "assets/noop-store-$version.nshpkg" --key "$keys/release.secret" \
+            --package "release/noop-store-$version.nshpkg" --key "$keys/release.secret" \
             --link "ios=https://apps.apple.com/app/id6835723652"
-          mv "$RUNNER_TEMP/store-manifest/latest.json" assets/store-latest.json
+          mv "$RUNNER_TEMP/store-manifest/latest.json" release/store-latest.json
           # NSH resolves the detached signature as latest.json.sig next to any manifest URL.
-          mv "$RUNNER_TEMP/store-manifest/latest.json.sig" assets/latest.json.sig
+          mv "$RUNNER_TEMP/store-manifest/latest.json.sig" release/latest.json.sig
           python3 scripts/prepare-client-release.py --version "$version" --build "$GITHUB_RUN_NUMBER" --channel direct
 
           # iOS offers a shell update only after a real App Store / TestFlight destination is configured.
@@ -276,19 +276,19 @@ jobs:
               *) echo "IOS_UPDATE_URL must be an App Store or TestFlight HTTPS URL" >&2; exit 1 ;;
             esac
           fi
-          nsh update-manifest assets/noop-"$version"-*.tar.gz assets/noop-"$version"-*.zip --entry . --out "$RUNNER_TEMP/direct-manifest" --key "$RUNNER_TEMP/keys/release.secret" \
+          nsh update-manifest release/noop-"$version"-*.tar.gz release/noop-"$version"-*.zip --entry . --out "$RUNNER_TEMP/direct-manifest" --key "$RUNNER_TEMP/keys/release.secret" \
             --notes "$RUNNER_TEMP/notes.md" \
-            --package assets/noop-"$version".nshpkg \
+            --package release/noop-"$version".nshpkg \
             --link "android=https://github.com/$GITHUB_REPOSITORY/releases/latest/download/noop-android.apk" "${links[@]}"
-          mv "$RUNNER_TEMP/direct-manifest/latest.json" assets/direct-latest.json
-          mv "$RUNNER_TEMP/direct-manifest/latest.json.sig" assets/direct-latest.json.sig
-          cp assets/store-latest.json assets/latest.json
+          mv "$RUNNER_TEMP/direct-manifest/latest.json" release/direct-latest.json
+          mv "$RUNNER_TEMP/direct-manifest/latest.json.sig" release/direct-latest.json.sig
+          cp release/store-latest.json release/latest.json
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          cd assets
+          cd release
           sha256sum * > sha256sums
           cat sha256sums
           if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then

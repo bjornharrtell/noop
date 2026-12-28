@@ -3,15 +3,15 @@
   "private": true,
   "type": "module",
   "bin": {
-    "noop": "src/cli.ts",
-    "hub": "src/cli.ts"
+    "noop": "backend/src/cli.ts",
+    "hub": "backend/src/cli.ts"
   },
   "scripts": {
-    "start": "bun src/cli.ts start --foreground",
-    "tick": "bun src/cli.ts tick",
-    "status": "bun src/cli.ts status",
+    "start": "bun backend/src/cli.ts start --foreground",
+    "tick": "bun backend/src/cli.ts tick",
+    "status": "bun backend/src/cli.ts status",
     "demo": "bun scripts/demo-server.ts",
-    "check": "bunx tsc --noEmit",
+    "check": "bunx tsc --noEmit -p backend",
     "test": "bun test"
   },
   "devDependencies": {

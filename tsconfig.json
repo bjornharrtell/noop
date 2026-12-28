@@ -1,2 +1,5 @@
-{ "compilerOptions": { "target": "ESNext", "module": "ESNext", "moduleResolution": "bundler", "strict": true,
-  "noEmit": true, "types": ["bun"], "skipLibCheck": true, "lib": ["ESNext"] }, "include": ["src", "test"] }
+{
+  "extends": "./.nsh/tsconfig.json",
+  "include": ["**/*.ts", "**/*.tsx"],
+  "exclude": ["backend", "cloud", "deploy", "node_modules", "scripts", "src/cli.ts", "website"]
+}

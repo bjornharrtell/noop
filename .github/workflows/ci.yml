@@ -8,9 +8,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
       - run: bun install --frozen-lockfile
-      - run: bunx tsc --noEmit
+      - run: bunx tsc --noEmit -p backend
       - run: bun test
-      - run: git config --global user.name ci && git config --global user.email ci@ci && ./test/e2e.sh
+      - run: git config --global user.name ci && git config --global user.email ci@ci && ./backend/test/e2e.sh
   # The client's `nsh test` on the NSH that `release.yml` packages with (repository variable NSH_VERSION), so
   # an nsh change that breaks the app shows up here instead of at release time. Same image as the release
   # Linux job, so the runtime it builds and caches links the same glibc. Pull requests from forks do not get
@@ -22,6 +22,6 @@ jobs:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup-nsh
         with:
-          ref: ${{ vars.NSH_VERSION || 'v0.10.0' }}
+          ref: ${{ vars.NSH_VERSION || 'v0.11.1' }}
           target: linux
       - run: nsh test

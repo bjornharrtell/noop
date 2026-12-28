@@ -1,9 +1,5 @@
-- New Briefing: the conclusions worth reading, gathered in one place.
-- On Mac, the chat floats as a glass pane under a compact title bar.
-- A redrawn app icon.
-- Updates show their release notes before you install them.
-- Switch between recent reports, and zoom a report with Shift+Esc.
-- Sending from history keeps your reading place, and only others' messages count as new.
-- The Memory page folds archived memory and older precedents.
-- iPhone settings are split into pages.
-- Other fixes and improvements.
+- New Pull Requests workspace: review open PRs across your repositories, read private internal Noop reviews and linked task reports, merge directly without waiting for CI, override review status, or dispatch an agent to resolve conflicts and stale change requests.
+- Refined Liquid Glass interface across macOS and iOS: interactive Liquid Glass action pills, animated glass segmented tabs, borderless decision options, frosted menus, and native edge fades that keep scrollbars unobstructed.
+- Native Settings window on Mac with grouped borderless cards, global GitHub repository settings, inline command editing, and cleaner AI account status cards.
+- Copy and save menu on every image, wider report tables, moving tasks between machines, and smarter Slack/Discord reply handling.
+- Stability and scheduler improvements across macOS, Linux, and Windows.

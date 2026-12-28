@@ -20,8 +20,8 @@ run()  { "$@" >>"$LOG" 2>&1; }  # details go to the log, not the screen
 
 on_fail() {
   printf "%s✗%s\n\n  Something went wrong. Asking the AI medic to fix it (details: %s)\n\n" "$R" "$N" "$LOG"
-  if command -v bun >/dev/null && [ -f "$APP/src/cli.ts" ]; then
-    bun "$APP/src/cli.ts" fix "install.sh failed. Log: $LOG. Finish the installation by rerunning: $0 $*" || true
+  if command -v bun >/dev/null && [ -f "$APP/backend/src/cli.ts" ]; then
+    bun "$APP/backend/src/cli.ts" fix "install.sh failed. Log: $LOG. Finish the installation by rerunning: $0 $*" || true
   elif command -v claude >/dev/null; then
     claude -p "Noop install.sh failed on $(uname -a). Read $LOG, fix the cause, then rerun the installer." --permission-mode acceptEdits || true
   fi

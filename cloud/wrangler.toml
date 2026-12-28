@@ -1,5 +1,6 @@
-# Your own Noop coordination plane on Cloudflare's free plan.
-# Deployed by `hub cloud deploy` (also run by `hub init` on the primary). Each user deploys into their own account.
+# The Worker is backend/cloud (deploy that one). A daemon from before backend/ existed deploys from this folder once more
+# while it updates itself, so this file stays complete: the same Worker (backend/test/old-paths.spec.ts), built through
+# src/index.ts here, with the web client where that daemon downloads it.
 name = "noop"
 main = "src/index.ts"
 compatibility_date = "2026-10-01"

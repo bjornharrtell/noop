@@ -25,7 +25,7 @@ function Run {
 trap {
   Write-Host ([char]0x2717) -ForegroundColor Red
   Write-Host "`n  Something went wrong. Asking the AI medic to fix it (details: $Log)`n"
-  if ((Get-Command bun -ErrorAction SilentlyContinue) -and (Test-Path "$App\src\cli.ts")) { bun "$App\src\cli.ts" fix "install.ps1 failed: $_ . Log: $Log" }
+  if ((Get-Command bun -ErrorAction SilentlyContinue) -and (Test-Path "$App\backend\src\cli.ts")) { bun "$App\backend\src\cli.ts" fix "install.ps1 failed: $_ . Log: $Log" }
   elseif (Get-Command claude -ErrorAction SilentlyContinue) { claude -p "Noop install.ps1 failed on Windows: $_ . Read $Log, fix the cause, then rerun the installer." }
   break
 }
@@ -64,9 +64,9 @@ if ($env:NOOP_GUEST) {
   $have = @("claude", "codex") | Where-Object { Get-Command $_ -ErrorAction SilentlyContinue }
   if ($have) { Ok ($have -join ", ") } else { Write-Host "! install claude (or codex) and log in; the guest runs tasks with this account's own login" -ForegroundColor Yellow }
   Step "guest"
-  Run { bun "$App\src\cli.ts" guest join $Guest[0] $Guest[1] }
+  Run { bun "$App\backend\src\cli.ts" guest join $Guest[0] $Guest[1] }
   Ok
-  Step "background service"; Run { bun "$App\src\cli.ts" guest install }; Ok
+  Step "background service"; Run { bun "$App\backend\src\cli.ts" guest install }; Ok
   Write-Host "`n  The guest now runs in the background and at every login of this account (log: ~\.noop-guest\guest.log).`n  Stop it with: noop guest uninstall`n"
   return
 }
@@ -77,8 +77,8 @@ if ($missing) { Write-Host "! missing: $($missing -join ', ') (install and log i
 Write-Host ""
 
 $env:NOOP_HOME = $HomeDir
-bun "$App\src\cli.ts" init @args   # joins your Noop; the first machine passes --primary
-Step "background service"; Run { bun "$App\src\cli.ts" install }; Run { powercfg /change standby-timeout-ac 0 }; Ok
+bun "$App\backend\src\cli.ts" init @args   # joins your Noop; the first machine passes --primary
+Step "background service"; Run { bun "$App\backend\src\cli.ts" install }; Run { powercfg /change standby-timeout-ac 0 }; Ok
 Write-Host ""
-bun "$App\src\cli.ts" status --brief
+bun "$App\backend\src\cli.ts" status --brief
 Write-Host ""

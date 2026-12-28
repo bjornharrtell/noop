@@ -7,7 +7,7 @@
 import { readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, relative } from "node:path";
-import { appendOnly } from "../src/sync";
+import { appendOnly } from "../backend/src/sync";
 
 const args = process.argv.slice(2);
 const dry = args.includes("--dry-run"), keepBoth = args.includes("--keep-both");

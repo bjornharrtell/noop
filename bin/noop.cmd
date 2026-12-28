@@ -1,2 +1,2 @@
 @echo off
-bun "%~dp0..\src\cli.ts" %*
+bun "%~dp0..\backend\src\cli.ts" %*

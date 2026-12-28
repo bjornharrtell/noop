@@ -7,8 +7,8 @@
 import { cpSync, existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { ClaudeModel, systemPrompt, localStore, think, type BrainOut } from "../src/brain";
-import type { WriteOp } from "../cloud/src/tools";
+import { ClaudeModel, systemPrompt, localStore, think, type BrainOut } from "../backend/src/brain";
+import type { WriteOp } from "../backend/cloud/src/tools";
 
 const arg = (k: string, d = "") => { const i = process.argv.indexOf(k); return i > 0 ? process.argv[i + 1] : d; };
 const MODEL = arg("--model", "claude-haiku-5-5");
