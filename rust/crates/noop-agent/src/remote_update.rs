@@ -13,6 +13,77 @@ use crate::Ctx;
 pub const REQUEST_FILE: &str = "update/request";
 pub const HELPER_UNIT: &str = "/etc/systemd/system/noop-update.path";
 const GIVE_UP_MS: i64 = 10 * 60_000;
+/// Never trigger two automatic updates within an hour, so a broken helper or release cannot restart-loop.
+const AUTO_COOLDOWN_MS: i64 = 60 * 60_000;
+
+/// `[update] check_minutes` in `config.toml` (default 30, as upstream). `0` or `[update] auto = false` turns it off.
+pub fn check_interval_ms(ctx: &Ctx) -> Option<i64> {
+    let doc = std::fs::read_to_string(ctx.mirror().join("config.toml"))
+        .ok()
+        .and_then(|t| t.parse::<toml::Value>().ok());
+    let tbl = doc.as_ref().and_then(|d| d.get("update"));
+    if tbl.and_then(|u| u.get("auto")).and_then(|v| v.as_bool()) == Some(false) {
+        return None;
+    }
+    let mins = tbl.and_then(|u| u.get("check_minutes")).and_then(|v| v.as_integer()).unwrap_or(30);
+    (mins > 0).then_some(mins.clamp(5, 24 * 60) * 60_000)
+}
+
+/// Mark a prior in-flight update done once the process is running the new version.
+pub fn settle_after_restart(ctx: &Ctx, current: &str) {
+    if let Some(prev) = report(ctx) {
+        let state = prev["state"].as_str().unwrap_or("");
+        let from = prev["from"].as_str().unwrap_or("");
+        let at = prev["at"].as_str().unwrap_or("");
+        let since = prev["since"].as_i64().unwrap_or(0);
+        if matches!(state, "updating" | "restarting") && !from.is_empty() && from != current && !at.is_empty() {
+            record(ctx, at, "done", current, from, since);
+        }
+    }
+}
+
+/// Periodic auto-update check (mirrors upstream `[update] check_minutes`): runs only when idle, at most once per
+/// `check_interval_ms`, and never triggers again within `AUTO_COOLDOWN_MS` of a prior automatic attempt.
+/// Updates `last_check_ms` whenever a check runs.
+pub async fn maybe_auto<F>(
+    ctx: &Ctx,
+    host: &str,
+    busy: usize,
+    current: &str,
+    now_ms: i64,
+    last_check_ms: &mut i64,
+    latest: F,
+) -> Next
+where
+    F: std::future::Future<Output = Result<String, String>>,
+{
+    settle_after_restart(ctx, current);
+    let Some(interval) = check_interval_ms(ctx) else { return Next::Carry };
+    if busy > 0 || (*last_check_ms > 0 && now_ms - *last_check_ms < interval) {
+        return Next::Carry;
+    }
+    // cooldown since the last automatic update trigger/attempt
+    if let Some(prev) = report(ctx) {
+        let at = prev["at"].as_str().unwrap_or("");
+        let since = prev["since"].as_i64().unwrap_or(0);
+        let state = prev["state"].as_str().unwrap_or("");
+        if at.starts_with("auto:") && state != "current" && now_ms - since < AUTO_COOLDOWN_MS {
+            return Next::Carry;
+        }
+    }
+    *last_check_ms = now_ms;
+    let ver = match latest.await {
+        Ok(v) => v,
+        Err(_) => return Next::Carry,
+    };
+    if !crate::update::newer(&ver, current) {
+        return Next::Carry;
+    }
+    let tag = format!("auto:{ver}:{now_ms}");
+    crate::work::journal(ctx, host, &format!("⬆️ auto-update {current} → {ver}"));
+    let _ = crate::commit(ctx, &format!("[{host}] auto-update {current} → {ver}")).await;
+    handle(ctx, &tag, busy, current, now_ms, async move { Ok(ver) }).await
+}
 
 fn state_path(ctx: &Ctx) -> std::path::PathBuf {
     ctx.home.join("update/state.json")
@@ -112,6 +183,48 @@ mod tests {
         record(&c, "r4", "updating", "1.0.1", "1.0.0", 0);
         handle(&c, "r4", 0, "1.0.0", GIVE_UP_MS + 1, async { Err("not asked".to_string()) }).await;
         assert_eq!(state(), "failed");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[tokio::test]
+    async fn periodic_auto_update_respects_config_busy_and_cooldown() {
+        let d = std::env::temp_dir().join(format!("noop-auto-update-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let c = Ctx::new("http://127.0.0.1:9", "k", &d);
+        std::fs::create_dir_all(c.mirror()).unwrap();
+
+        // default interval is 30 minutes
+        assert_eq!(check_interval_ms(&c), Some(30 * 60_000));
+        std::fs::write(c.mirror().join("config.toml"), "[update]\ncheck_minutes = 0\n").unwrap();
+        assert_eq!(check_interval_ms(&c), None);
+        std::fs::write(c.mirror().join("config.toml"), "[update]\nauto = false\n").unwrap();
+        assert_eq!(check_interval_ms(&c), None);
+        std::fs::write(c.mirror().join("config.toml"), "[update]\ncheck_minutes = 15\n").unwrap();
+        assert_eq!(check_interval_ms(&c), Some(15 * 60_000));
+
+        // busy host skips check without advancing last_check
+        let mut last = 0i64;
+        let now = 1_000_000_000i64;
+        maybe_auto(&c, "m1", 1, "0.1.40", now, &mut last, async { panic!("should not check while busy") }).await;
+        assert_eq!(last, 0);
+
+        // idle host on current version checks and advances last_check
+        maybe_auto(&c, "m1", 0, "0.1.40", now, &mut last, async { Ok("0.1.40".into()) }).await;
+        assert_eq!(last, now);
+        assert!(report(&c).is_none());
+
+        // before interval elapses, does not check again
+        maybe_auto(&c, "m1", 0, "0.1.40", now + 60_000, &mut last, async { panic!("too soon") }).await;
+
+        // cooldown blocks repeat auto attempts within an hour
+        record(&c, "auto:0.1.41:1000", "failed", "err", "0.1.40", now + 20 * 60_000);
+        maybe_auto(&c, "m1", 0, "0.1.40", now + 30 * 60_000, &mut last, async { panic!("in cooldown") }).await;
+
+        // settling after restart marks done
+        record(&c, "auto:0.1.41:1000", "updating", "0.1.41", "0.1.40", now);
+        settle_after_restart(&c, "0.1.41");
+        assert_eq!(report(&c).unwrap()["state"], "done");
+
         std::fs::remove_dir_all(&d).ok();
     }
 }

@@ -370,21 +370,38 @@ async fn watch_forever(c: &noop_agent::Ctx, agent: &dyn noop_agent::work::Agent,
 }
 
 /// Report this machine once a minute (the server calls it offline after three), also while a task runs, and act on
-/// an "update all machines" request that comes back.
+/// an "update all machines" request or periodic auto-update check.
 #[cfg(feature = "copilot")]
 async fn report_forever(c: &noop_agent::Ctx, host: &str) {
+    noop_agent::remote_update::settle_after_restart(c, env!("CARGO_PKG_VERSION"));
+    let mut last_auto_check = 0i64;
     loop {
         let busy = noop_agent::heartbeat::busy_count(c, host);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
         match noop_agent::heartbeat::push(c, host, busy).await {
             Ok(Some(request)) => {
-                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
                 let next = noop_agent::remote_update::handle(c, &request, busy, env!("CARGO_PKG_VERSION"), now, noop_agent::update::latest_version()).await;
                 if next == noop_agent::remote_update::Next::Restart {
                     println!("updated; restarting");
                     std::process::exit(0);
                 }
             }
-            Ok(None) => {}
+            Ok(None) => {
+                let next = noop_agent::remote_update::maybe_auto(
+                    c,
+                    host,
+                    busy,
+                    env!("CARGO_PKG_VERSION"),
+                    now,
+                    &mut last_auto_check,
+                    noop_agent::update::latest_version(),
+                )
+                .await;
+                if next == noop_agent::remote_update::Next::Restart {
+                    println!("auto-updated; restarting");
+                    std::process::exit(0);
+                }
+            }
             Err(e) => eprintln!("heartbeat: {e}"),
         }
         // refresh the Pull Requests workspace snapshot every 10 minutes on the primary machine

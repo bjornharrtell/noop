@@ -261,6 +261,12 @@ Insights (b855bb8, fa1d88e) was ported in 0.1.35.
 Not ported: capability tags, merging or pushing in listed repos, PR status in chat, showing a saved secret,
 Slack, and the AI-account features. The merged web app has controls for some of these that this server does not answer.
 
+## Added in 0.1.41
+
+- Periodic auto-update for `noop-agent` (`[update] check_minutes = 30`, matching upstream; set `check_minutes = 0` or
+  `auto = false` to disable): checks GitHub Releases when idle, uses the existing checksum-verified updater and
+  `noop-update.path` root helper unit, journals the upgrade, and enforces a 1-hour cooldown between automatic attempts.
+
 ## Added in 0.1.40
 
 - Fixed remaining permission-gate false rejections during security checks and report writes:
