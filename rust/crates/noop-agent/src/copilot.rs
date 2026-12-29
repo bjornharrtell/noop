@@ -4,15 +4,19 @@
 //! here is the only thing standing between an agent and a release, a merge or your credentials. Authentication is the
 //! machine's own `copilot` login; nothing is read from the environment here.
 
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use copilot_sdk::handler::{PermissionHandler, PermissionResult};
-use copilot_sdk::types::{CreateSessionOptions, MessageOptions, PermissionRequestData, PermissionRequestKind, RequestId, SessionId};
+use copilot_sdk::types::{
+    CreateSessionOptions, McpHttpServerConfig, McpServerConfig, McpStdioServerConfig, MessageOptions,
+    PermissionRequestData, PermissionRequestKind, RequestId, SessionId,
+};
 use copilot_sdk::{
-    CliProgram, Client, ClientMode, ClientOptions, RuntimeConnection, SpawnedProcessOptions,
+    CliProgram, Client, ClientMode, ClientOptions, IndexMap, RuntimeConnection, SpawnedProcessOptions,
 };
 
 /// Where the machine's own Copilot CLI is: `COPILOT_CLI_PATH`, else the first `copilot` on PATH.
@@ -53,6 +57,7 @@ pub struct Outcome {
 struct Gates {
     cwd: PathBuf,
     blocked: Arc<Mutex<Vec<String>>>,
+    overrides: Vec<String>,
 }
 
 #[async_trait]
@@ -66,7 +71,7 @@ impl PermissionHandler for Gates {
             PermissionRequestKind::Mcp => Some("mcp"),
             _ => None,
         });
-        match gates::blocked_request_with_kind(kind, &data.extra, &self.cwd) {
+        match gates::blocked_request_with_context(kind, &data.extra, &self.cwd, &self.overrides) {
             Some(reason) => {
                 let what = data.tool_call_id.clone().unwrap_or_else(|| "a request".into());
                 self.blocked.lock().map(|mut b| b.push(format!("{what}: {reason}"))).ok();
@@ -78,7 +83,17 @@ impl PermissionHandler for Gates {
     }
 }
 
+/// Extra runtime context for a task run: shared secrets, MCP servers, scoped gate overrides, and live-step tracking.
+#[derive(Default)]
+pub struct RunOptions {
+    pub extra_env: HashMap<String, String>,
+    pub mcp_servers: BTreeMap<String, crate::secrets::McpServer>,
+    pub gate_overrides: Vec<String>,
+    pub task_id: Option<String>,
+}
+
 /// The Copilot agent as the work loop sees it: a model, a timeout, and the machine's own login.
+#[derive(Clone)]
 pub struct Copilot {
     pub model: Option<String>,
     pub timeout: Duration,
@@ -91,6 +106,36 @@ impl crate::work::Agent for Copilot {
         cwd: &'a Path,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + 'a>> {
         Box::pin(async move { run(prompt, cwd, self.model.as_deref(), self.timeout).await.map(|o| o.text) })
+    }
+
+    fn run_task<'a>(
+        &'a self,
+        prompt: &'a str,
+        cwd: &'a Path,
+        run_ctx: crate::work::RunContext<'a>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let extra_env = crate::secrets::fetch(run_ctx.ctx).await;
+            let mcp_servers = crate::secrets::mcp_servers(run_ctx.ctx, &extra_env);
+            let opts = RunOptions {
+                extra_env,
+                mcp_servers,
+                gate_overrides: run_ctx.gate_overrides.to_vec(),
+                task_id: (!run_ctx.task_id.is_empty()).then(|| run_ctx.task_id.to_string()),
+            };
+            run_with_options(prompt, cwd, self.model.as_deref(), self.timeout, opts)
+                .await
+                .map(|o| o.text)
+        })
+    }
+}
+
+struct StepGuard(Option<String>);
+impl Drop for StepGuard {
+    fn drop(&mut self) {
+        if let Some(ref id) = self.0 {
+            crate::machine::clear_step(id);
+        }
     }
 }
 
@@ -115,15 +160,40 @@ impl Drop for RunTmp {
 
 /// Run one prompt in `cwd` and return the assistant's answer.
 pub async fn run(prompt: &str, cwd: &Path, model: Option<&str>, timeout: Duration) -> Result<Outcome, String> {
+    run_with_options(prompt, cwd, model, timeout, RunOptions::default()).await
+}
+
+/// Run one prompt in `cwd` with shared secrets, MCP servers, scoped gate overrides, and live-step tracking.
+pub async fn run_with_options(
+    prompt: &str,
+    cwd: &Path,
+    model: Option<&str>,
+    timeout: Duration,
+    opts: RunOptions,
+) -> Result<Outcome, String> {
     let program = copilot_cli()?;
     // the session's working directory must exist before the runtime is asked for it
     if !cwd.is_dir() {
         std::fs::create_dir_all(cwd).map_err(|e| format!("cannot create the working directory {}: {e}", cwd.display()))?;
     }
+    let _step_guard = StepGuard(opts.task_id.clone());
+    if let Some(ref tid) = opts.task_id {
+        crate::machine::set_step(tid, "starting");
+    }
     let tmp = RunTmp::new();
     let mut env: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
-        .filter(|(k, _)| k != "NOOP_AGENT" && !(tmp.is_some() && (k == "TMPDIR" || k == "TMP" || k == "TEMP")))
+        .filter(|(k, _)| {
+            let ks = k.to_string_lossy();
+            ks != "NOOP_AGENT"
+                && !opts.extra_env.contains_key(ks.as_ref())
+                && !(tmp.is_some() && matches!(ks.as_ref(), "TMPDIR" | "TMP" | "TEMP"))
+        })
         .collect();
+    for (k, v) in &opts.extra_env {
+        if crate::secrets::is_safe_env_name(k) {
+            env.push((k.into(), v.into()));
+        }
+    }
     // marks agent runs so `noop decide` refuses to approve its own card (upstream f5d1135, #702)
     env.push(("NOOP_AGENT".into(), "1".into()));
     if let Some(ref t) = tmp {
@@ -143,11 +213,31 @@ pub async fn run(prompt: &str, cwd: &Path, model: Option<&str>, timeout: Duratio
 
     let blocked = Arc::new(Mutex::new(Vec::new()));
     let mut cfg = {
-        let handler = Gates { cwd: cwd.to_path_buf(), blocked: blocked.clone() };
+        let handler = Gates { cwd: cwd.to_path_buf(), blocked: blocked.clone(), overrides: opts.gate_overrides };
         let mut c = CreateSessionOptions::default().with_permissions(move |group| group.with_on_request(Arc::new(handler)));
         c.working_directory = Some(cwd.to_path_buf());
         c.model = model.map(str::to_string);
         c.events.streaming = Some(true);
+        if !opts.mcp_servers.is_empty() {
+            let mut servers = IndexMap::new();
+            for (name, srv) in opts.mcp_servers {
+                let mc = match srv {
+                    crate::secrets::McpServer::Stdio { command, args, env } => McpServerConfig::Stdio(McpStdioServerConfig {
+                        command,
+                        args,
+                        env,
+                        ..Default::default()
+                    }),
+                    crate::secrets::McpServer::Http { url, headers } => McpServerConfig::Http(McpHttpServerConfig {
+                        url,
+                        headers,
+                        ..Default::default()
+                    }),
+                };
+                servers.insert(name, mc);
+            }
+            c.mcp.servers = Some(servers);
+        }
         c
     };
     cfg.client_name = Some("noop".into());
@@ -158,6 +248,7 @@ pub async fn run(prompt: &str, cwd: &Path, model: Option<&str>, timeout: Duratio
     let text = Arc::new(Mutex::new(String::new()));
     let mut events = session.subscribe();
     let sink = text.clone();
+    let step_tid = opts.task_id.clone();
     let collector = tokio::spawn(async move {
         while let Ok(event) = events.recv().await {
             match event.event_type.as_str() {
@@ -166,6 +257,17 @@ pub async fn run(prompt: &str, cwd: &Path, model: Option<&str>, timeout: Duratio
                         if let Ok(mut t) = sink.lock() {
                             t.push_str(d);
                         }
+                    }
+                }
+                "tool.execution_start" => {
+                    if let Some(ref tid) = step_tid {
+                        let step = event
+                            .data
+                            .get("toolTitle")
+                            .or_else(|| event.data.get("toolName"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("working");
+                        crate::machine::set_step(tid, step);
                     }
                 }
                 "session.idle" => break,

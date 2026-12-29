@@ -341,12 +341,19 @@ fn hostname() -> String {
     std::fs::read_to_string("/proc/sys/kernel/hostname").map(|s| s.trim().to_string()).unwrap_or_else(|_| "machine".into())
 }
 
-/// Answer the owner, forever (or once). The server holds the request up to 25 s when nothing is waiting, so an idle
-/// machine asks rarely.
+/// Answer the owner, forever (or once). Uses `WS /api/host/stream` for instant inbox nudges when connected, falling
+/// back to 25 s long-polling when the socket is down.
 #[cfg(feature = "copilot")]
 async fn watch_forever(c: &noop_agent::Ctx, agent: &dyn noop_agent::work::Agent, host: &str, once: bool) {
+    let nudge = std::sync::Arc::new(tokio::sync::Notify::new());
+    let connected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if !once {
+        tokio::spawn(noop_agent::bridge::watch_host_stream(c.clone(), nudge.clone(), connected.clone()));
+    }
     loop {
-        match noop_agent::bridge::step(c, host, agent, 25).await {
+        let ws_up = connected.load(std::sync::atomic::Ordering::Relaxed);
+        let wait_secs = if once || ws_up { 0 } else { 25 };
+        match noop_agent::bridge::step(c, host, agent, wait_secs).await {
             Ok(s) => {
                 if s.answered > 0 {
                     println!("answered {} message(s), cursor {}", s.answered, s.after);
@@ -356,6 +363,12 @@ async fn watch_forever(c: &noop_agent::Ctx, agent: &dyn noop_agent::work::Agent,
                 }
                 if once {
                     break;
+                }
+                if ws_up {
+                    tokio::select! {
+                        () = nudge.notified() => {}
+                        () = tokio::time::sleep(std::time::Duration::from_secs(60)) => {}
+                    }
                 }
             }
             Err(e) => {
@@ -414,12 +427,23 @@ async fn report_forever(c: &noop_agent::Ctx, host: &str) {
     }
 }
 
-/// Housekeeping, then one task at a time, forever (or until the queue is empty with `once`).
+/// Housekeeping, then up to `[host] max_parallel` tasks at a time, forever (or one task with `once`).
 #[cfg(feature = "copilot")]
-async fn work_forever(c: &noop_agent::Ctx, agent: &dyn noop_agent::work::Agent, host: &str, once: bool) {
+async fn work_forever(c: &noop_agent::Ctx, agent: &noop_agent::copilot::Copilot, host: &str, once: bool) {
     let mut last_supervise = 0i64;
     let mut last_held: Option<String> = None;
+    let mut in_flight: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut tasks: tokio::task::JoinSet<(String, Result<noop_agent::work::Done, String>)> = tokio::task::JoinSet::new();
     loop {
+        while let Some(res) = tasks.try_join_next() {
+            if let Ok((tid, outcome)) = res {
+                in_flight.remove(&tid);
+                match outcome {
+                    Ok(d) => println!("{}: {}", d.id, d.result.lines().next().unwrap_or("").trim()),
+                    Err(e) => eprintln!("run failed ({tid}): {e}"),
+                }
+            }
+        }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
@@ -434,6 +458,14 @@ async fn work_forever(c: &noop_agent::Ctx, agent: &dyn noop_agent::work::Agent, 
             }
             Ok(_) => {}
             Err(e) => eprintln!("routines: {e}"),
+        }
+        match noop_agent::supervisor::wake_waiting(c, host, now) {
+            Ok(n) if n > 0 => {
+                let _ = noop_agent::commit(c, "wake waiting tasks").await;
+                println!("woke {n} waiting task(s)");
+            }
+            Ok(_) => {}
+            Err(e) => eprintln!("waiting: {e}"),
         }
         match noop_agent::supervisor::reap(c, host, now) {
             Ok((released, dropped)) => {
@@ -461,11 +493,20 @@ async fn work_forever(c: &noop_agent::Ctx, agent: &dyn noop_agent::work::Agent, 
             };
             let pulled = noop_agent::pull(c).await;
             match pulled.and_then(|_| noop_agent::supervisor::supervise(c, host, now, &fleet)) {
-                Ok(n) if n.any() => {
-                    let _ = noop_agent::commit(c, "supervisor").await;
-                    println!("supervisor: released {}, resumed {}, requeued {}, cards {}", n.released, n.resumed, n.requeued, n.cards);
+                Ok(n) => {
+                    let withdrew = noop_agent::supervisor::withdraw_settled_merge_cards(c, host).await;
+                    if n.any() || !withdrew.is_empty() {
+                        let _ = noop_agent::commit(c, "supervisor").await;
+                        println!(
+                            "supervisor: released {}, resumed {}, requeued {}, cards {}, withdrew {}",
+                            n.released,
+                            n.resumed,
+                            n.requeued,
+                            n.cards,
+                            withdrew.len()
+                        );
+                    }
                 }
-                Ok(_) => {}
                 Err(e) => eprintln!("supervisor: {e}"),
             }
         }
@@ -507,22 +548,50 @@ async fn work_forever(c: &noop_agent::Ctx, agent: &dyn noop_agent::work::Agent, 
             continue;
         }
         last_held = None;
-        match noop_agent::work::work_once(c, host, agent).await {
-            Ok(Some(d)) => println!("{}: {}", d.id, d.result.lines().next().unwrap_or("").trim()),
-            Ok(None) => {
-                if once {
-                    println!("nothing waiting");
+        if once {
+            match noop_agent::work::work_once(c, host, agent).await {
+                Ok(Some(d)) => println!("{}: {}", d.id, d.result.lines().next().unwrap_or("").trim()),
+                Ok(None) => println!("nothing waiting"),
+                Err(e) => fail(e),
+            }
+            break;
+        }
+        let max_p = noop_agent::machine::max_parallel(c);
+        let mut started_any = false;
+        while in_flight.len() < max_p {
+            match noop_agent::work::claim_next(c, host, &in_flight).await {
+                Ok(Some(active)) => {
+                    let tid = active.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                    in_flight.insert(tid.clone());
+                    started_any = true;
+                    let (c2, h2, a2) = (c.clone(), host.to_string(), agent.clone());
+                    tasks.spawn(async move {
+                        let out = noop_agent::work::run_claimed(&c2, &h2, &a2, active).await;
+                        (tid, out)
+                    });
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    eprintln!("claim failed: {e}");
                     break;
                 }
-                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
             }
-            Err(e) => {
-                if once {
-                    fail(e)
+        }
+        if !in_flight.is_empty() {
+            tokio::select! {
+                Some(res) = tasks.join_next() => {
+                    if let Ok((tid, outcome)) = res {
+                        in_flight.remove(&tid);
+                        match outcome {
+                            Ok(d) => println!("{}: {}", d.id, d.result.lines().next().unwrap_or("").trim()),
+                            Err(e) => eprintln!("run failed ({tid}): {e}"),
+                        }
+                    }
                 }
-                eprintln!("run failed: {e}");
-                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                () = tokio::time::sleep(std::time::Duration::from_secs(30)) => {}
             }
+        } else if !started_any {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
         }
     }
 }

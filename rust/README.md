@@ -261,6 +261,24 @@ Insights (b855bb8, fa1d88e) was ported in 0.1.35.
 Not ported: capability tags, merging or pushing in listed repos, PR status in chat, showing a saved secret,
 Slack, and the AI-account features. The merged web app has controls for some of these that this server does not answer.
 
+## Added in 0.1.42
+
+- Closed the remaining Rust agent port gaps:
+  - Channel edits and archiving (`POST /api/channels` -> `channels/<slug>.md`) via `channels.rs`.
+  - Replying on a blocked task's page answers cards recorded under `blocked_on` as well as `decision`.
+  - Answering an already-withdrawn decision card tells the owner it was withdrawn instead of passing the message to chat.
+  - Real `proposed`, `waiting`, and `failed` task counts in status reports, and `kind: "proposals"` for `P-####` cards.
+  - Shared secrets (`GET /api/secrets/values`, filtered against dangerous loader env vars) and `[mcp_servers]` (with
+    `${VAR}` expansion) passed into Copilot runs.
+  - Scoped one-run `gate_override` unlocking (`merge`, `release`, `publish`, `delete`, `push_main`) from explicit owner
+    approvals on decision cards (never from precedents, withdrawals, or for credentials/force-push/`rm -rf /`).
+  - Parallel task execution up to `[host] max_parallel` (`work_forever` `JoinSet` with in-flight deduplication).
+  - Additional chat actions: `repo`/`agent` on new tasks, `cancel`, `priority`, `reassign` (agent/host), and `remember`.
+  - Supervisor auto-withdrawal of pure merge cards whose GitHub PRs were already merged or closed externally.
+  - Live tool-step tracking (`tool.execution_start` -> `step` on active/running views) and `tasks/waiting/` timer /
+    read-only `wait_check` wakes (capped at 6 wakes before parking in `tasks/blocked/`).
+  - `WS /api/host/stream` inbox nudges in `watch_forever` with automatic fallback to 25 s long-polling.
+
 ## Added in 0.1.41
 
 - Periodic auto-update for `noop-agent` (`[update] check_minutes = 30`, matching upstream; set `check_minutes = 0` or

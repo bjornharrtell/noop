@@ -351,6 +351,162 @@ pub fn supervise(ctx: &Ctx, host: &str, now_ms: i64, fleet: &Fleet) -> Result<Co
     Ok(n)
 }
 
+/// Extract `(owner/repo, pr_number)` pairs from an open pure-merge decision card. Returns empty if the card is not a
+/// merge card, has no identifiable PR, or asks for more than merging (e.g. a release, revert, or post-merge work).
+pub fn merge_card_prs(card: &crate::decisions::Card) -> Vec<(String, u64)> {
+    if !card.id.starts_with("D-") || card.meta.contains_key("supervisor_cause") {
+        return Vec::new();
+    }
+    let hay = format!("{}\n{}", card.question, card.options);
+    let low = hay.to_ascii_lowercase();
+    if !low.contains("merge") {
+        return Vec::new();
+    }
+    // leave cards alone when they ask for more than the merge itself (upstream f5d1135)
+    if ["release", "revert", "deploy", "publish", "afterward", "after merge", "then tag", "cherry-pick"]
+        .iter()
+        .any(|w| low.contains(w))
+    {
+        return Vec::new();
+    }
+    let url_re = regex::Regex::new(r"(?i)github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)").unwrap();
+    let ref_re = regex::Regex::new(r"(?i)\b([\w.-]+/[\w.-]+)#(\d+)\b").unwrap();
+    let mut out = Vec::new();
+    for c in url_re.captures_iter(&hay).chain(ref_re.captures_iter(&hay)) {
+        if let Ok(n) = c[2].parse::<u64>() {
+            let pair = (c[1].to_ascii_lowercase(), n);
+            if !out.contains(&pair) {
+                out.push(pair);
+            }
+        }
+    }
+    out
+}
+
+/// Auto-withdraw open merge decision cards when every PR they name is already MERGED or CLOSED on GitHub (upstream f5d1135).
+pub async fn withdraw_settled_merge_cards(ctx: &Ctx, host: &str) -> Vec<String> {
+    let mut withdrawn = Vec::new();
+    for card in crate::decisions::open(ctx) {
+        let prs = merge_card_prs(&card);
+        if prs.is_empty() {
+            continue;
+        }
+        let mut states = Vec::new();
+        let mut all_settled = true;
+        for (repo, num) in &prs {
+            let (r2, n2) = (repo.clone(), *num);
+            let st = tokio::task::spawn_blocking(move || {
+                let out = std::process::Command::new("gh")
+                    .args(["pr", "view", &n2.to_string(), "-R", &r2, "--json", "state"])
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    .ok()?;
+                if !out.status.success() {
+                    return None;
+                }
+                let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+                v.get("state").and_then(|s| s.as_str()).map(String::from)
+            })
+            .await
+            .ok()
+            .flatten();
+            match st.as_deref() {
+                Some("MERGED") => states.push(format!("{repo}#{num} merged")),
+                Some("CLOSED") => states.push(format!("{repo}#{num} closed")),
+                _ => {
+                    all_settled = false;
+                    break;
+                }
+            }
+        }
+        if all_settled && !states.is_empty() {
+            let reason = format!("PR already settled ({})", states.join(", "));
+            if crate::decisions::withdraw(ctx, &card.id, &reason).is_ok() {
+                crate::work::journal(ctx, host, &format!("↩️ supervisor withdrew {}: {reason}", card.id));
+                let _ = crate::decisions::announce_withdrawn(ctx, host, &card.id, &reason).await;
+                withdrawn.push(card.id);
+            }
+        }
+    }
+    withdrawn
+}
+
+const MAX_WAKES: u32 = 6;
+
+/// Wake tasks parked in `tasks/waiting/` whose `wake_at` timer elapsed or whose read-only `wait_check` command output
+/// changed. After `MAX_WAKES` wake-ups without finishing, parks the task in `tasks/blocked/` so it stops cycling.
+pub fn wake_waiting(ctx: &Ctx, host: &str, now_ms: i64) -> Result<usize, String> {
+    let mut woken = 0usize;
+    for (path, doc) in tasks_in(ctx, "waiting") {
+        let id = task_id(&path, &doc);
+        let due_clock = doc.meta.get("wake_at").and_then(|s| parse_stamp(s)).is_some_and(|t| now_ms >= t);
+        let mut due_check = false;
+        let mut updated_last: Option<String> = None;
+
+        if !due_clock {
+            if let Some(cmd) = doc.meta.get("wait_check").map(String::as_str).filter(|c| !c.trim().is_empty()) {
+                if crate::gates::blocked_shell(cmd).is_none() {
+                    if let Ok(out) = std::process::Command::new("sh")
+                        .args(["-c", cmd])
+                        .current_dir(ctx.mirror())
+                        .stdin(std::process::Stdio::null())
+                        .output()
+                    {
+                        let snap = format!(
+                            "{}:{}",
+                            out.status.code().unwrap_or(1),
+                            String::from_utf8_lossy(&out.stdout).trim().chars().take(200).collect::<String>()
+                        );
+                        match doc.meta.get("wait_check_last") {
+                            Some(prev) if prev != &snap => due_check = true,
+                            None => updated_last = Some(snap),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(snap) = updated_last {
+            let mut m = doc.meta.clone();
+            m.insert("wait_check_last".into(), snap);
+            write_doc(&path, &m, &doc.body)?;
+            continue;
+        }
+        if !due_clock && !due_check {
+            continue;
+        }
+
+        let wakes: u32 = doc.meta.get("wakes").and_then(|w| w.parse().ok()).unwrap_or(0) + 1;
+        let why = if due_check { "wait_check changed" } else { "wait timer elapsed" };
+        if wakes > MAX_WAKES {
+            let mut m = doc.meta.clone();
+            for k in ["wake_at", "wait_check", "wait_check_last"] {
+                m.remove(k);
+            }
+            m.insert("wakes".into(), wakes.to_string());
+            m.insert("status".into(), "blocked".into());
+            let body = format!("{}\n\n> Supervisor ({}): exceeded {MAX_WAKES} wait cycles; parked for review.\n", doc.body.trim_end(), crate::work::chrono_like_now());
+            write_doc(&ctx.mirror().join(format!("tasks/blocked/{id}.md")), &m, &body)?;
+            std::fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            crate::work::journal(ctx, host, &format!("⏸ {id} parked after {MAX_WAKES} wait cycles"));
+        } else {
+            let mut m = doc.meta.clone();
+            for k in ["wake_at", "status", "wait_check_last"] {
+                m.remove(k);
+            }
+            m.insert("wakes".into(), wakes.to_string());
+            m.insert("resumed".into(), "yes".into());
+            let body = format!("{}\n\n> Woken ({}): {why} (wake {wakes}/{MAX_WAKES}).\n", doc.body.trim_end(), crate::work::chrono_like_now());
+            write_doc(&ctx.mirror().join(format!("tasks/inbox/{id}.md")), &m, &body)?;
+            std::fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            crate::work::journal(ctx, host, &format!("⏰ {id} woken ({why})"));
+        }
+        woken += 1;
+    }
+    Ok(woken)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -537,6 +693,39 @@ mod tests {
         }
         let n = supervise(&ctx, "vps", 0, &Fleet::default()).unwrap();
         assert!(!n.any(), "{n:?}");
+        std::fs::remove_dir_all(h).ok();
+    }
+
+    #[test]
+    fn merge_card_prs_identifies_pure_merge_cards_only() {
+        let card = |q: &str, opts: &str| crate::decisions::Card {
+            id: "D-0001".into(),
+            question: q.into(),
+            options: opts.into(),
+            ..Default::default()
+        };
+        assert_eq!(merge_card_prs(&card("Merge owner/repo#42?", "A: yes\nB: wait")), vec![("owner/repo".into(), 42)]);
+        assert_eq!(
+            merge_card_prs(&card("Ready to merge?", "A: Merge https://github.com/Org/App/pull/7\nB: hold")),
+            vec![("org/app".into(), 7)]
+        );
+        assert!(merge_card_prs(&card("Merge owner/repo#42 and cut release?", "A: yes")).is_empty());
+        assert!(merge_card_prs(&card("Which color for owner/repo#42?", "A: blue")).is_empty());
+    }
+
+    #[test]
+    fn wake_waiting_wakes_on_timer_and_parks_after_max_wakes() {
+        let h = home("wait");
+        let ctx = Ctx::new("http://x", "k", &h);
+        let now = parse_stamp("2026-12-29T12:00:00Z").unwrap();
+        put(&ctx, "tasks/waiting/T-0001.md", &[("id", "T-0001"), ("wake_at", "2026-12-29T11:50:00Z")]);
+        put(&ctx, "tasks/waiting/T-0002.md", &[("id", "T-0002"), ("wake_at", "2026-12-29T12:30:00Z")]);
+        put(&ctx, "tasks/waiting/T-0003.md", &[("id", "T-0003"), ("wake_at", "2026-12-29T11:00:00Z"), ("wakes", "6")]);
+
+        assert_eq!(wake_waiting(&ctx, "vps", now).unwrap(), 2);
+        assert!(ctx.mirror().join("tasks/inbox/T-0001.md").is_file());
+        assert!(ctx.mirror().join("tasks/waiting/T-0002.md").is_file(), "not due yet");
+        assert!(ctx.mirror().join("tasks/blocked/T-0003.md").is_file(), "exceeded max wakes");
         std::fs::remove_dir_all(h).ok();
     }
 }

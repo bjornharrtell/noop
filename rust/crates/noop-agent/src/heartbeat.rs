@@ -26,7 +26,7 @@ fn view(kind: &str, path: &std::path::Path) -> Option<serde_json::Value> {
         .get("id")
         .cloned()
         .or_else(|| path.file_stem().map(|s| s.to_string_lossy().to_string()))?;
-    Some(json!({
+    let mut row = json!({
         "id": id,
         "title": get("title"),
         "state": kind,
@@ -37,7 +37,13 @@ fn view(kind: &str, path: &std::path::Path) -> Option<serde_json::Value> {
         "created": get("created"),
         "failures": get("failures"),
         "blocked_on": get("blocked_on"),
-    }))
+    });
+    if kind == "active" {
+        if let Some(step) = crate::machine::step_of(&id) {
+            row["step"] = json!(step);
+        }
+    }
+    Some(row)
 }
 
 /// Tasks in a folder, newest first by id.
@@ -94,9 +100,14 @@ pub fn status(ctx: &Ctx, host: &str, busy: usize) -> serde_json::Value {
     let decisions: Vec<serde_json::Value> = crate::decisions::open(ctx)
         .into_iter()
         .map(|c| {
+            let kind = if c.id.starts_with("P-") || c.meta.get("kind").map(String::as_str) == Some("proposals") {
+                "proposals"
+            } else {
+                "decision"
+            };
             json!({
                 "id": c.id,
-                "kind": "decision",
+                "kind": kind,
                 "question": c.question,
                 "held": c.meta.get("held").map(|h| h == "true").unwrap_or(false),
                 "task": c.task,
@@ -105,6 +116,7 @@ pub fn status(ctx: &Ctx, host: &str, busy: usize) -> serde_json::Value {
         .collect();
     let open = {
         let mut v = views(ctx, "inbox");
+        v.extend(views(ctx, "waiting"));
         v.extend(views(ctx, "blocked"));
         v.truncate(12);
         v
@@ -123,12 +135,12 @@ pub fn status(ctx: &Ctx, host: &str, busy: usize) -> serde_json::Value {
     };
     json!({
         "tasks": {
-            "proposed": 0,
+            "proposed": count(ctx, "proposed"),
             "inbox": count(ctx, "inbox"),
             "active": count(ctx, "active"),
-            "waiting": 0,
+            "waiting": count(ctx, "waiting"),
             "blocked": count(ctx, "blocked"),
-            "failed": 0,
+            "failed": count(ctx, "failed"),
             "done": count(ctx, "done"),
         },
         // what the app lists: the tasks being run now, then everything still open and the newest finished

@@ -103,20 +103,46 @@ fn data_heredoc_opener(line: &str) -> Option<(String, bool)> {
     (!delim.is_empty()).then(|| (delim.to_string(), strip_tabs))
 }
 
+/// Parse a task's `gate_override` front-matter value (comma-separated classes: `merge`, `release`, `publish`,
+/// `delete`, `push_main`).
+pub fn parse_overrides(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| matches!(s.as_str(), "merge" | "release" | "publish" | "delete" | "push_main"))
+        .collect()
+}
+
+fn block_class(needle: &str) -> Option<&'static str> {
+    match needle {
+        "gh release" => Some("release"),
+        "gh pr merge" | "git merge" => Some("merge"),
+        "npm publish" | "cargo publish" | "bun publish" => Some("publish"),
+        "gh repo delete" | "git push --delete" => Some("delete"),
+        _ => None,
+    }
+}
+
 /// Why this shell command is refused, if it is.
 pub fn blocked_shell(cmd: &str) -> Option<&'static str> {
+    blocked_shell_with_overrides(cmd, &[])
+}
+
+/// Like [`blocked_shell`], honoring scoped one-run owner approvals (`merge`, `release`, `publish`, `delete`,
+/// `push_main`). Force-pushes, `rm -rf /`, and credential reads are never overridden.
+pub fn blocked_shell_with_overrides(cmd: &str, overrides: &[String]) -> Option<&'static str> {
     let cmd = strip_data_heredocs(cmd);
     let c = norm(&cmd);
+    let has = |class: &str| overrides.iter().any(|o| o == class);
     // a force push is a rewrite of published history; a plain push of a work branch is part of ordinary work
     if c.contains("git push") && (c.contains("--force") || c.contains(" -f ") || c.ends_with(" -f") || c.contains("--mirror")) {
         return Some("force-pushing is the owner's call");
     }
     // checked on the unfolded command, so each line of a script is read on its own
-    if pushes_default_branch(&cmd.to_lowercase()) {
+    if pushes_default_branch(&cmd.to_lowercase()) && !has("push_main") {
         return Some("pushing to main or master is the owner's call; push a branch and open a pull request");
     }
     for (needle, reason) in SHELL_BLOCKS {
-        if c.contains(needle) {
+        if c.contains(needle) && !block_class(needle).is_some_and(has) {
             return Some(reason);
         }
     }
@@ -473,16 +499,21 @@ pub fn blocked_request(extra: &Value, cwd: &Path) -> Option<&'static str> {
 /// Like [`blocked_request`], carrying the SDK's top-level `PermissionRequestData::kind` (which `#[serde(flatten)]`
 /// removes from `extra` on flat requests).
 pub fn blocked_request_with_kind(kind: Option<&str>, extra: &Value, cwd: &Path) -> Option<&'static str> {
-    check(extra, kind.unwrap_or(""), cwd)
+    blocked_request_with_context(kind, extra, cwd, &[])
 }
 
-fn check(v: &Value, inherited_kind: &str, cwd: &Path) -> Option<&'static str> {
+/// Full permission check with top-level kind and scoped one-run owner overrides.
+pub fn blocked_request_with_context(kind: Option<&str>, extra: &Value, cwd: &Path, overrides: &[String]) -> Option<&'static str> {
+    check(extra, kind.unwrap_or(""), cwd, overrides)
+}
+
+fn check(v: &Value, inherited_kind: &str, cwd: &Path, overrides: &[String]) -> Option<&'static str> {
     match v {
-        Value::Array(a) => a.iter().find_map(|x| check(x, inherited_kind, cwd)),
+        Value::Array(a) => a.iter().find_map(|x| check(x, inherited_kind, cwd, overrides)),
         Value::Object(o) => {
             let kind = o.get("kind").and_then(Value::as_str).unwrap_or(inherited_kind);
             if let Some(cmd) = COMMAND_KEYS.iter().find_map(|k| o.get(*k).and_then(Value::as_str)) {
-                if let Some(reason) = blocked_shell(cmd) {
+                if let Some(reason) = blocked_shell_with_overrides(cmd, overrides) {
                     return Some(reason);
                 }
                 let cleaned = strip_data_heredocs(cmd);
@@ -528,7 +559,7 @@ fn check(v: &Value, inherited_kind: &str, cwd: &Path) -> Option<&'static str> {
                         }
                     }
                 } else if val.is_object() || val.is_array() {
-                    if let Some(reason) = check(val, kind, cwd) {
+                    if let Some(reason) = check(val, kind, cwd, overrides) {
                         return Some(reason);
                     }
                 }
@@ -755,6 +786,14 @@ mod tests {
         assert!(blocked_request(&fine, &dir).is_none());
         let escape = json!({ "request": { "path": "../../etc/passwd" } });
         assert!(blocked_request(&escape, &dir).is_some());
+        // scoped overrides unlock only the approved class, never force-push/credentials/rm -rf /
+        let merge = parse_overrides("merge");
+        assert!(blocked_shell_with_overrides("gh pr merge 12 --squash", &merge).is_none());
+        assert!(blocked_shell_with_overrides("gh release create v1", &merge).is_some());
+        assert!(blocked_shell_with_overrides("git push --force origin main", &parse_overrides("push_main")).is_some());
+        assert!(blocked_shell_with_overrides("git push origin main", &parse_overrides("push_main")).is_none());
+        assert!(blocked_shell_with_overrides("cat ~/.ssh/id_rsa", &parse_overrides("merge,release,delete,publish,push_main")).is_some());
+        assert!(blocked_shell_with_overrides("rm -rf /", &parse_overrides("delete")).is_some());
         std::fs::remove_dir_all(&dir).ok();
     }
 }

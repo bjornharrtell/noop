@@ -118,8 +118,22 @@ pub async fn step(ctx: &Ctx, host: &str, agent: &dyn Agent, wait_secs: u64) -> R
                         journal(ctx, host, &format!("pr action failed: {}", first_line(&e)));
                     }
                 }
-                // a channel edit or a fleet update is written to the shared files: pull them in
-                "channel" | "update" => out.files = true,
+                // the owner edited a channel's goal, name, or archived state from the app
+                "channel" => {
+                    if let Some(slug) = item.get("slug").and_then(|v| v.as_str()) {
+                        let goal = item.get("goal").and_then(|v| v.as_str());
+                        let archived = item.get("archived").and_then(|v| v.as_bool());
+                        let name = item.get("name").and_then(|v| v.as_str());
+                        crate::pull(ctx).await?;
+                        if crate::channels::update(ctx, slug, goal, archived, name)? {
+                            journal(ctx, host, &format!("📺 channel {slug} updated"));
+                            crate::commit(ctx, &format!("[{host}] channel {slug}")).await?;
+                        }
+                        out.files = true;
+                    }
+                }
+                // a fleet update is written to the shared files: pull them in
+                "update" => out.files = true,
                 _ => {}
             }
             continue;
@@ -161,6 +175,13 @@ pub async fn step(ctx: &Ctx, host: &str, agent: &dyn Agent, wait_secs: u64) -> R
                 out.answered += 1;
                 continue;
             }
+            // if the card was already withdrawn, tell the owner instead of passing their answer to chat (upstream f5d1135)
+            if let Some(reason) = crate::decisions::withdrawn_reason(ctx, &card) {
+                let msg = format!("{card} was already withdrawn ({reason}); your answer was not used.");
+                reply(ctx, host, &msg, channel).await?;
+                out.answered += 1;
+                continue;
+            }
             // not an open card here (already answered, or words without a pick): the message goes on as chat
         }
         // written on a task's page or in reply to it: it belongs to that task, as the owner chose; no guess needed
@@ -180,12 +201,21 @@ The owner wrote:\n\n{text}\n\n\
 Decide what this is:\n\
 - about an existing task, open or finished (a correction, \"again\", more requirements, the next step of it): amend that task;\n\
   amending a finished task reopens it under the same id\n\
+- stopping/cancelling/finishing a task: cancel\n\
+- changing a task's priority: priority (urgent|high|normal|low)\n\
+- moving a task to another agent or machine: reassign\n\
+- saving a lasting owner preference or rule to memory/*.md: remember\n\
 - new real work (fix, build, investigate, review, prepare a release: anything that takes more than a minute) means a task\n\
+  (include optional \"repo\": \"owner/name\" and \"agent\": \"<member>\" when clear)\n\
 - a question, a status check or small talk means an answer, from the tasks above when it is about them\n\
 Merging, releasing, publishing and touching credentials are the owner's call: still create the task, and its run asks.\n\
 Reply with ONE JSON object and nothing else:\n\
 {{\"action\":\"amend\",\"id\":\"T-0000\",\"text\":\"<one line to the owner>\"}}\n\
-or {{\"action\":\"task\",\"title\":\"<under 80 characters>\",\"details\":\"<what to do, as much context as helps>\",\"priority\":\"normal\",\"text\":\"<one line to the owner>\"}}\n\
+or {{\"action\":\"cancel\",\"id\":\"T-0000\",\"done\":false,\"text\":\"<one line to the owner>\"}}\n\
+or {{\"action\":\"priority\",\"id\":\"T-0000\",\"priority\":\"high\",\"text\":\"<one line to the owner>\"}}\n\
+or {{\"action\":\"reassign\",\"id\":\"T-0000\",\"agent\":\"lead\",\"host\":\"any\",\"text\":\"<one line to the owner>\"}}\n\
+or {{\"action\":\"remember\",\"file\":\"memory/owner.md\",\"text\":\"<rule to save>\",\"reply\":\"<one line to the owner>\"}}\n\
+or {{\"action\":\"task\",\"title\":\"<under 80 characters>\",\"details\":\"<what to do, as much context as helps>\",\"repo\":\"<optional owner/name>\",\"agent\":\"lead\",\"priority\":\"normal\",\"text\":\"<one line to the owner>\"}}\n\
 or {{\"action\":\"reply\",\"text\":\"<the answer, two or three sentences>\"}}.",
             crate::work::today(),
             crate::work::hhmm(),
@@ -202,6 +232,60 @@ or {{\"action\":\"reply\",\"text\":\"<the answer, two or three sentences>\"}}.",
                     .map(str::trim)
                     .filter(|t| !t.is_empty())
                     .map(str::to_string);
+                if action == "cancel" {
+                    let id = json.as_ref().and_then(|j| j.get("id")).and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                    let done = json.as_ref().and_then(|j| j.get("done")).and_then(|v| v.as_bool()).unwrap_or(false);
+                    crate::pull(ctx).await?;
+                    let res = crate::cancel::apply(ctx, host, &id, done)?;
+                    if res != "not found" {
+                        crate::commit(ctx, &format!("[{host}] {} {id}", if done { "finish" } else { "cancel" })).await?;
+                        let fallback = format!("{id} {res}.");
+                        reply(ctx, host, text_to_owner.as_deref().unwrap_or(&fallback), channel).await?;
+                        out.answered += 1;
+                        continue;
+                    }
+                }
+                if action == "priority" {
+                    let id = json.as_ref().and_then(|j| j.get("id")).and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                    let prio = json.as_ref().and_then(|j| j.get("priority")).and_then(|v| v.as_str()).unwrap_or("normal").trim();
+                    crate::pull(ctx).await?;
+                    if set_task_priority(ctx, &id, prio)? {
+                        journal(ctx, host, &format!("↕️ {id} priority → {prio} (owner chat)"));
+                        crate::commit(ctx, &format!("[{host}] priority {id} {prio}")).await?;
+                        let fallback = format!("Set {id} priority to {prio}.");
+                        reply(ctx, host, text_to_owner.as_deref().unwrap_or(&fallback), channel).await?;
+                        out.answered += 1;
+                        continue;
+                    }
+                }
+                if action == "reassign" {
+                    let id = json.as_ref().and_then(|j| j.get("id")).and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                    let to_agent = json.as_ref().and_then(|j| j.get("agent")).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+                    let to_host = json.as_ref().and_then(|j| j.get("host")).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+                    crate::pull(ctx).await?;
+                    if let Some(moved) = reassign_task(ctx, &id, to_agent, to_host)? {
+                        journal(ctx, host, &format!("🔀 {id} reassigned ({moved})"));
+                        crate::commit(ctx, &format!("[{host}] reassign {id}")).await?;
+                        let fallback = format!("Reassigned {id} ({moved}).");
+                        reply(ctx, host, text_to_owner.as_deref().unwrap_or(&fallback), channel).await?;
+                        out.answered += 1;
+                        continue;
+                    }
+                }
+                if action == "remember" {
+                    let file = json.as_ref().and_then(|j| j.get("file")).and_then(|v| v.as_str()).unwrap_or("memory/owner.md").trim();
+                    let note = json.as_ref().and_then(|j| j.get("text")).and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let say = json.as_ref().and_then(|j| j.get("reply")).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+                    crate::pull(ctx).await?;
+                    if remember_note(ctx, file, note)? {
+                        journal(ctx, host, &format!("🧠 remembered in {file}: {}", first_line(note)));
+                        crate::commit(ctx, &format!("[{host}] remember in {file}")).await?;
+                        let fallback = format!("Saved to {file}.");
+                        reply(ctx, host, say.unwrap_or(&fallback), channel).await?;
+                        out.answered += 1;
+                        continue;
+                    }
+                }
                 if action == "amend" {
                     let id = json.as_ref().and_then(|j| j.get("id")).and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
                     if follow_up(ctx, host, &id, &text, text_to_owner.as_deref(), channel).await? {
@@ -223,9 +307,29 @@ or {{\"action\":\"reply\",\"text\":\"<the answer, two or three sentences>\"}}.",
                     if !title.is_empty() {
                         let details = json.as_ref().and_then(|j| j.get("details")).and_then(|v| v.as_str()).unwrap_or("").to_string();
                         let priority = json.as_ref().and_then(|j| j.get("priority")).and_then(|v| v.as_str()).unwrap_or("normal");
+                        let chosen_agent = json
+                            .as_ref()
+                            .and_then(|j| j.get("agent"))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|a| !a.is_empty() && !a.contains(['/', '\\', '.']) && ctx.mirror().join("agents").join(a).is_dir())
+                            .unwrap_or("lead");
+                        let repo = json
+                            .as_ref()
+                            .and_then(|j| j.get("repo"))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|r| !r.is_empty() && !r.contains(".."));
                         // the run needs the files too, not only the model's summary of the message
                         let details = if files.is_empty() { details } else { format!("{details}\n\n{text}") };
-                        let id = crate::work::queue_task(ctx, &title, &details, priority, "lead", "owner")?;
+                        let id = crate::work::queue_task(ctx, &title, &details, priority, chosen_agent, "owner")?;
+                        if let Some(r) = repo {
+                            let p = ctx.mirror().join(format!("tasks/inbox/{id}.md"));
+                            if let Ok(mut d) = crate::work::read_doc(&p) {
+                                d.meta.insert("repo".into(), r.to_string());
+                                let _ = crate::work::write_doc(&p, &d.meta, &d.body);
+                            }
+                        }
                         if let Some(channel) = channel {
                             crate::work::set_channel(ctx, &id, channel)?;
                         }
@@ -385,6 +489,137 @@ fn first_line(s: &str) -> String {
     l.chars().take(160).collect()
 }
 
+/// Change a task's priority (`urgent`, `high`, `normal`, `low`). Returns `true` if updated.
+pub fn set_task_priority(ctx: &Ctx, id: &str, priority: &str) -> Result<bool, String> {
+    if !matches!(priority, "urgent" | "high" | "normal" | "low") {
+        return Ok(false);
+    }
+    let Some((_, path)) = crate::followup::find(ctx, id) else { return Ok(false) };
+    let mut doc = crate::work::read_doc(&path)?;
+    doc.meta.insert("priority".into(), priority.to_string());
+    crate::work::write_doc(&path, &doc.meta, &doc.body)?;
+    Ok(true)
+}
+
+/// Reassign a task to another agent and/or host (clearing stale `host:` requirement tags when host changes).
+pub fn reassign_task(ctx: &Ctx, id: &str, agent: Option<&str>, host: Option<&str>) -> Result<Option<String>, String> {
+    let Some((_, path)) = crate::followup::find(ctx, id) else { return Ok(None) };
+    let mut doc = crate::work::read_doc(&path)?;
+    let mut parts = Vec::new();
+    if let Some(a) = agent.filter(|a| !a.is_empty() && !a.contains(['/', '\\', '.'])) {
+        let prev = doc.meta.get("agent").cloned().unwrap_or_else(|| "lead".into());
+        doc.meta.insert("agent".into(), a.to_string());
+        parts.push(format!("agent {prev} → {a}"));
+    }
+    if let Some(h) = host.filter(|h| !h.is_empty() && !h.contains(['/', '\\'])) {
+        let prev = doc.meta.get("host").cloned().unwrap_or_else(|| "any".into());
+        doc.meta.insert("host".into(), h.to_string());
+        if let Some(req) = doc.meta.get("requires").cloned() {
+            let kept: Vec<&str> = req.split(',').map(str::trim).filter(|r| !r.is_empty() && !r.starts_with("host:")).collect();
+            if kept.is_empty() {
+                doc.meta.remove("requires");
+            } else {
+                doc.meta.insert("requires".into(), kept.join(", "));
+            }
+        }
+        parts.push(format!("host {prev} → {h}"));
+    }
+    if parts.is_empty() {
+        return Ok(None);
+    }
+    crate::work::write_doc(&path, &doc.meta, &doc.body)?;
+    Ok(Some(parts.join(", ")))
+}
+
+/// Append a bullet line to a `memory/<name>.md` file (refuses path escapes and non-memory paths).
+pub fn remember_note(ctx: &Ctx, rel: &str, text: &str) -> Result<bool, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(false);
+    }
+    let rel = rel.trim().trim_start_matches('/');
+    let Some(name) = rel.strip_prefix("memory/") else { return Ok(false) };
+    if name.contains('/') || name.contains("..") || !name.ends_with(".md") || name == "lessons.md" {
+        return Ok(false);
+    }
+    let path = ctx.mirror().join("memory").join(name);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let mut body = std::fs::read_to_string(&path).unwrap_or_default();
+    if !body.is_empty() && !body.ends_with('\n') {
+        body.push('\n');
+    }
+    let line = if text.starts_with("- ") { text.to_string() } else { format!("- {text}") };
+    body.push_str(&format!("{line}\n"));
+    std::fs::write(&path, body).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(true)
+}
+
+/// Connect to `WS /api/host/stream` and wake `nudge` whenever an inbox item arrives. Keeps reconnecting with backoff
+/// on disconnects; callers also keep long-polling as a fallback when the socket is down.
+pub async fn watch_host_stream(ctx: Ctx, nudge: std::sync::Arc<tokio::sync::Notify>, connected: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, http::HeaderValue, Message};
+
+    // workspace builds pull both aws-lc-rs (reqwest) and ring (lettre) into rustls; pick one so wss:// never panics
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+    let ws_base = if let Some(rest) = ctx.url.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = ctx.url.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else {
+        return;
+    };
+    let url = format!("{ws_base}/api/host/stream");
+    let mut backoff = 5u64;
+    loop {
+        let mut req = match url.clone().into_client_request() {
+            Ok(r) => r,
+            Err(_) => return,
+        };
+        if let Ok(val) = HeaderValue::from_str(&format!("Bearer {}", ctx.token)) {
+            req.headers_mut().insert("authorization", val);
+        }
+        match tokio_tungstenite::connect_async(req).await {
+            Ok((mut ws, _)) => {
+                backoff = 5;
+                connected.store(true, std::sync::atomic::Ordering::Relaxed);
+                // drain anything that arrived before the socket came up
+                nudge.notify_one();
+                let mut ping = tokio::time::interval(std::time::Duration::from_secs(45));
+                loop {
+                    tokio::select! {
+                        msg = ws.next() => match msg {
+                            Some(Ok(Message::Text(t))) => {
+                                if let Ok(v) = serde_json::from_str::<serde_json::Value>(t.as_ref()) {
+                                    if v.get("type").and_then(|x| x.as_str()) == Some("inbox") {
+                                        nudge.notify_one();
+                                    }
+                                }
+                            }
+                            Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                            _ => {}
+                        },
+                        _ = ping.tick() => {
+                            if ws.send(Message::Text("ping".into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                connected.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+            Err(_) => {
+                connected.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(backoff)).await;
+        backoff = (backoff * 2).min(30);
+    }
+}
+
 /// The first JSON object in a reply, if there is one.
 fn json_object(s: &str) -> Option<serde_json::Value> {
     let start = s.find('{')?;
@@ -404,5 +639,34 @@ mod tests {
         assert_eq!(card_answer("T-0001", "A"), None);
         assert_eq!(card_answer("", "what about D-0001?"), None);
         assert_eq!(card_answer("", "D-0001"), None, "an id alone answers nothing");
+    }
+
+    #[test]
+    fn chat_task_priority_reassign_and_remember() {
+        let d = std::env::temp_dir().join(format!("noop-bridge-ops-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let c = Ctx::new("http://x", "k", &d);
+        let id = crate::work::queue_task(&c, "Test task", "body", "normal", "lead", "owner").unwrap();
+        let p = c.mirror().join(format!("tasks/inbox/{id}.md"));
+        let mut doc = crate::work::read_doc(&p).unwrap();
+        doc.meta.insert("requires".into(), "host:old-box, cli:cargo".into());
+        crate::work::write_doc(&p, &doc.meta, &doc.body).unwrap();
+
+        assert!(set_task_priority(&c, &id, "urgent").unwrap());
+        assert!(!set_task_priority(&c, &id, "bogus").unwrap());
+        let moved = reassign_task(&c, &id, Some("reporter"), Some("new-box")).unwrap().unwrap();
+        assert!(moved.contains("reporter") && moved.contains("new-box"), "{moved}");
+        let doc = crate::work::read_doc(&p).unwrap();
+        assert_eq!(doc.meta.get("priority").map(String::as_str), Some("urgent"));
+        assert_eq!(doc.meta.get("agent").map(String::as_str), Some("reporter"));
+        assert_eq!(doc.meta.get("host").map(String::as_str), Some("new-box"));
+        assert_eq!(doc.meta.get("requires").map(String::as_str), Some("cli:cargo"));
+
+        assert!(remember_note(&c, "memory/owner.md", "Prefer concise PR titles").unwrap());
+        assert!(!remember_note(&c, "../escape.md", "bad").unwrap());
+        assert!(!remember_note(&c, "memory/lessons.md", "log").unwrap());
+        let mem = std::fs::read_to_string(c.mirror().join("memory/owner.md")).unwrap();
+        assert!(mem.contains("- Prefer concise PR titles"));
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

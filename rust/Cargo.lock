@@ -1443,29 +1443,32 @@ dependencies = [
 
 [[package]]
 name = "noop-agent"
-version = "0.1.41"
+version = "0.1.42"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
  "chrono",
  "copilot-sdk",
  "flate2",
+ "futures-util",
  "noop-core",
  "noop-server",
  "regex",
  "reqwest",
  "rusqlite",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tar",
  "tokio",
+ "tokio-tungstenite 0.30.0",
  "toml",
 ]
 
 [[package]]
 name = "noop-core"
-version = "0.1.41"
+version = "0.1.42"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -1478,7 +1481,7 @@ dependencies = [
 
 [[package]]
 name = "noop-server"
-version = "0.1.41"
+version = "0.1.42"
 dependencies = [
  "aes-gcm",
  "axum",
@@ -2618,7 +2621,11 @@ checksum = "17a073bfed563fa236697a068031408a93cd9522e08abf9933ead3e73411bd71"
 dependencies = [
  "futures-util",
  "log",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
  "tokio",
+ "tokio-rustls",
  "tungstenite 0.30.0",
 ]
 
@@ -2819,6 +2826,8 @@ dependencies = [
  "httparse",
  "log",
  "rand 0.10.4",
+ "rustls",
+ "rustls-pki-types",
  "sha1 0.11.0",
  "thiserror",
 ]

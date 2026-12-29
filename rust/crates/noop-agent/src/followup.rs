@@ -11,8 +11,8 @@ use std::path::PathBuf;
 use crate::work::{chrono_like_now, read_doc, write_doc};
 use crate::Ctx;
 
-const STATES: [&str; 5] = ["inbox", "active", "blocked", "done", "failed"];
-const OPEN: [&str; 3] = ["inbox", "active", "blocked"];
+const STATES: [&str; 6] = ["inbox", "active", "waiting", "blocked", "done", "failed"];
+const OPEN: [&str; 4] = ["inbox", "active", "waiting", "blocked"];
 
 /// Where task `id` is: (state folder, file).
 pub fn find(ctx: &Ctx, id: &str) -> Option<(&'static str, PathBuf)> {
@@ -44,7 +44,13 @@ pub fn add(ctx: &Ctx, id: &str, text: &str) -> Result<Option<(Added, String)>, S
     let doc = read_doc(&path)?;
     let title = doc.meta.get("title").cloned().unwrap_or_else(|| id.to_string());
     if state == "blocked" {
-        if let Some(card) = doc.meta.get("decision").filter(|c| ctx.mirror().join(format!("decisions/open/{c}.md")).is_file()) {
+        // open_card writes `blocked_on`; older tasks may use `decision`
+        if let Some(card) = doc
+            .meta
+            .get("blocked_on")
+            .or_else(|| doc.meta.get("decision"))
+            .filter(|c| ctx.mirror().join(format!("decisions/open/{c}.md")).is_file())
+        {
             let card = card.clone();
             crate::decisions::answer(ctx, &card, text.trim(), "owner", "")?;
             return Ok(Some((Added::Answered(card), title)));
@@ -182,6 +188,15 @@ mod tests {
         assert_eq!(add(&c, "T-0004", "A, go").unwrap().unwrap().0, Added::Answered("D-0001".into()));
         assert!(c.mirror().join("decisions/closed/D-0001.md").is_file());
         assert!(std::fs::read_to_string(c.mirror().join("tasks/inbox/T-0004.md")).unwrap().contains("A, go"));
+        // blocked_on (what decisions::open_card writes) answers its open card too
+        task(&c, "blocked", "T-0006", "deploy", &[("blocked_on", "D-0002")]);
+        let mut m2 = BTreeMap::new();
+        for (k, v) in [("id", "D-0002"), ("task", "T-0006"), ("question", "Deploy?")] {
+            m2.insert(k.to_string(), v.to_string());
+        }
+        write_doc(&c.mirror().join("decisions/open/D-0002.md"), &m2, "Deploy?").unwrap();
+        assert_eq!(add(&c, "T-0006", "A").unwrap().unwrap().0, Added::Answered("D-0002".into()));
+        assert!(c.mirror().join("decisions/closed/D-0002.md").is_file());
         // blocked without an open card: reopened
         task(&c, "blocked", "T-0005", "stuck", &[("blocked_on", "nothing")]);
         assert_eq!(add(&c, "T-0005", "try again").unwrap().unwrap().0, Added::Reopened);

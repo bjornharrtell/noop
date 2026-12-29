@@ -4,16 +4,32 @@
 //! the server's compare-and-swap, which is the lock between machines: the second machine to try loses the commit and puts
 //! the file back. Finishing writes `tasks/done/`, a journal line and a feed event.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 
 use crate::Ctx;
 
+/// Context passed to a task run: the fleet handle, the task id (for live step reporting), and any one-run gate overrides.
+pub struct RunContext<'a> {
+    pub ctx: &'a Ctx,
+    pub task_id: &'a str,
+    pub gate_overrides: &'a [String],
+}
+
 /// Something that can work on a task: GitHub Copilot in the shipped build, a stand-in in tests.
-pub trait Agent {
+pub trait Agent: Send + Sync {
     fn run<'a>(&'a self, prompt: &'a str, cwd: &'a Path) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>>;
+
+    fn run_task<'a>(
+        &'a self,
+        prompt: &'a str,
+        cwd: &'a Path,
+        _run_ctx: RunContext<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+        self.run(prompt, cwd)
+    }
 }
 
 /// A document with front matter, as every Noop file is written: `---` block, then the body.
@@ -60,10 +76,10 @@ fn tasks_dir(ctx: &Ctx, kind: &str) -> PathBuf {
     ctx.mirror().join("tasks").join(kind)
 }
 
-/// The next free task id, `T-0001` style, after whatever is in inbox, active and done.
+/// The next free task id, `T-0001` style, after whatever is in inbox, active, waiting, and done.
 pub fn next_task_id(ctx: &Ctx) -> String {
     let mut max = 0u32;
-    for kind in ["inbox", "active", "done", "blocked", "rejected", "proposed", "failed"] {
+    for kind in ["inbox", "active", "waiting", "done", "blocked", "rejected", "proposed", "failed"] {
         let Ok(rd) = std::fs::read_dir(tasks_dir(ctx, kind)) else { continue };
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
@@ -234,38 +250,79 @@ pub struct Done {
     pub result: String,
 }
 
-/// One round: claim the next task, run the agent on it, record the outcome. `Ok(None)` means nothing was waiting.
-pub async fn work_once(ctx: &Ctx, host: &str, agent: &dyn Agent) -> Result<Option<Done>, String> {
+/// A wait request a run ended with (` ```wait\n{"waiting_on":"...","wait_minutes":15,"wait_check":"..."}\n``` `).
+#[derive(Debug, PartialEq)]
+pub struct WaitReq {
+    pub waiting_on: String,
+    pub wait_minutes: i64,
+    pub wait_check: String,
+}
+
+pub const WAIT_PROMPT_NOTE: &str = "If the task cannot continue yet because it is waiting on CI, a deploy, or an external check (not an owner decision), end your answer with a fenced block whose info string is `wait`, holding JSON like {\"waiting_on\": \"<what it waits for>\", \"wait_minutes\": 15, \"wait_check\": \"<optional read-only shell command>\"}.";
+
+pub fn parse_wait(answer: &str) -> Option<(WaitReq, String)> {
+    const FENCE: &str = "```wait";
+    let start = answer.rfind(FENCE)?;
+    let rest = &answer[start + FENCE.len()..];
+    let end = rest.find("\n```")?;
+    let v: serde_json::Value = serde_json::from_str(rest[..end].trim()).ok()?;
+    let waiting_on = v.get("waiting_on")?.as_str()?.trim().chars().take(200).collect::<String>();
+    if waiting_on.is_empty() {
+        return None;
+    }
+    let wait_minutes = v.get("wait_minutes").and_then(|n| n.as_i64()).unwrap_or(15).clamp(5, 24 * 60);
+    let wait_check = v.get("wait_check").and_then(|s| s.as_str()).unwrap_or("").trim().chars().take(400).collect();
+    let after = rest[end + 4..].trim();
+    let text = format!("{}\n\n{after}", answer[..start].trim_end()).trim().to_string();
+    Some((WaitReq { waiting_on, wait_minutes, wait_check }, text))
+}
+
+/// Claim the next eligible task from the inbox (skipping `skip_ids` already running on this host).
+pub async fn claim_next(ctx: &Ctx, host: &str, skip_ids: &HashSet<String>) -> Result<Option<PathBuf>, String> {
     crate::pull(ctx).await?;
     if crate::machine::worker_disabled(ctx) {
         return Ok(None);
     }
-    // a task pinned to another machine, or needing what this one lacks, is left for a machine that fits;
-    // a task whose claim fails is skipped for the rest of the tick, capped at 2 failed claims (upstream 385e100, #678)
     let caps = crate::machine::caps(ctx, host);
     let mine = |p: &PathBuf| {
         let Ok(d) = read_doc(p) else { return true };
-        // and one waiting out a model outage is left alone until its time
+        let id = d.meta.get("id").cloned().or_else(|| p.file_stem().map(|s| s.to_string_lossy().to_string())).unwrap_or_default();
+        if skip_ids.contains(&id) {
+            return false;
+        }
         let waiting = d.meta.get("not_before").and_then(|t| t.parse::<u64>().ok()).is_some_and(|t| t > now_secs());
         !waiting && crate::machine::can_run(&d.meta, host, &caps)
     };
-    let mut active = None;
     let mut failed_claims = 0usize;
     for path in inbox(ctx).into_iter().filter(mine) {
         if let Some(a) = claim(ctx, &path, host).await? {
-            active = Some(a);
-            break;
+            return Ok(Some(a));
         }
         failed_claims += 1;
         if failed_claims >= 2 {
             break;
         }
     }
-    let Some(active) = active else { return Ok(None) };
+    Ok(None)
+}
+
+/// One round: claim the next task, run the agent on it, record the outcome. `Ok(None)` means nothing was waiting.
+pub async fn work_once(ctx: &Ctx, host: &str, agent: &dyn Agent) -> Result<Option<Done>, String> {
+    let Some(active) = claim_next(ctx, host, &HashSet::new()).await? else { return Ok(None) };
+    run_claimed(ctx, host, agent, active).await.map(Some)
+}
+
+/// Run an already-claimed task file (`tasks/active/<id>.md`) and record its outcome.
+pub async fn run_claimed(ctx: &Ctx, host: &str, agent: &dyn Agent, active: PathBuf) -> Result<Done, String> {
     let doc = read_doc(&active)?;
     let id = doc.meta.get("id").cloned().unwrap_or_else(|| "T-?".into());
     let title = doc.meta.get("title").cloned().unwrap_or_default();
     let agent_id = doc.meta.get("agent").cloned().unwrap_or_default();
+    let gate_overrides = doc
+        .meta
+        .get("gate_override")
+        .map(|s| crate::gates::parse_overrides(s))
+        .unwrap_or_default();
     let mem = ctx.mirror().join("agents").join(if agent_id.is_empty() { "lead" } else { &agent_id }).join("memory.md");
     for f in crate::context::archive_agent_memory(&mem, &id, &today()) {
         journal(ctx, host, &format!("{id} archived old lessons to {}", f.strip_prefix(ctx.mirror()).unwrap_or(&f).display()));
@@ -279,6 +336,8 @@ pub async fn work_once(ctx: &Ctx, host: &str, agent: &dyn Agent) -> Result<Optio
     );
     prompt.push_str("\n\n");
     prompt.push_str(crate::decisions::PROMPT_NOTE);
+    prompt.push_str("\n\n");
+    prompt.push_str(WAIT_PROMPT_NOTE);
     if crate::proposals::at_followup_limit(ctx, &doc.meta) {
         prompt.push_str("\n\n");
         prompt.push_str(crate::proposals::LIMIT_NOTE);
@@ -310,8 +369,9 @@ pub async fn work_once(ctx: &Ctx, host: &str, agent: &dyn Agent) -> Result<Optio
             }
         }
     };
+    let run_ctx = RunContext { ctx, task_id: &id, gate_overrides: &gate_overrides };
     let ran = tokio::select! {
-        r = agent.run(&prompt, &cwd) => r,
+        r = agent.run_task(&prompt, &cwd, run_ctx) => r,
         () = watch => {
             journal(ctx, host, &format!("🛑 {id} stopped mid-run: the owner cancelled it"));
             let own = cwd.file_name().is_some_and(|n| n.to_string_lossy().ends_with(&format!("-{id}")));
@@ -320,7 +380,7 @@ pub async fn work_once(ctx: &Ctx, host: &str, agent: &dyn Agent) -> Result<Optio
                 let _ = tokio::task::spawn_blocking(move || crate::workspaces::release(&c2, &cwd)).await;
             }
             crate::commit(ctx, &format!("[{host}] stopped {id}")).await?;
-            return Ok(Some(Done { id, result: "cancelled by the owner".into() }));
+            return Ok(Done { id, result: "cancelled by the owner".into() });
         }
     };
     // what the gates refused, so a run that reports "rejected" can be understood
@@ -335,13 +395,14 @@ pub async fn work_once(ctx: &Ctx, host: &str, agent: &dyn Agent) -> Result<Optio
         // cancelled after the watch last looked: the owner's cancel stands, the result is not recorded as done
         journal(ctx, host, &format!("🛑 {id} was cancelled while it finished; its result is dropped"));
         crate::commit(ctx, &format!("[{host}] stopped {id}")).await?;
-        return Ok(Some(Done { id, result: "cancelled by the owner".into() }));
+        return Ok(Done { id, result: "cancelled by the owner".into() });
     }
     let current = read_doc(&active).ok();
     let body = current.as_ref().map(|d| d.body.clone()).unwrap_or_else(|| doc.body.clone());
     let followed_up = body.trim() != doc.body.trim();
-    // the owner may have renamed it while it ran
     let mut doc = doc;
+    // one-run gate override is consumed by this run and never leaks to later runs
+    doc.meta.remove("gate_override");
     if let Some(title) = current.and_then(|d| d.meta.get("title").cloned()) {
         doc.meta.insert("title".into(), title);
     }
@@ -389,10 +450,18 @@ pub async fn work_once(ctx: &Ctx, host: &str, agent: &dyn Agent) -> Result<Optio
         }
     };
 
-    // the run may end with a question for the owner instead of a result
+    // the run may end with a question for the owner or a wait condition instead of a final result
     let (ask, result) = match crate::decisions::parse_ask(&result) {
         Some((ask, rest)) => (Some(ask), rest),
         None => (None, result),
+    };
+    let (wait_req, result) = if ask.is_none() {
+        match parse_wait(&result) {
+            Some((w, rest)) => (Some(w), rest),
+            None => (None, result),
+        }
+    } else {
+        (None, result)
     };
 
     // work the run found but was not asked for: proposed to the owner (or queued, by the autonomy level)
@@ -427,12 +496,31 @@ pub async fn work_once(ctx: &Ctx, host: &str, agent: &dyn Agent) -> Result<Optio
         std::fs::remove_file(&active).ok();
         journal(ctx, host, &format!("{id} runs again with the owner's follow-up"));
         crate::commit(ctx, &format!("[{host}] {id} again with follow-up")).await?;
-        return Ok(Some(Done { id, result }));
+        return Ok(Done { id, result });
     }
 
     if let Some(ask) = ask {
         wait_for_answer(ctx, host, agent, &doc.meta, &body, &result, &ask).await?;
-        return Ok(Some(Done { id, result }));
+        return Ok(Done { id, result });
+    }
+
+    if let Some(w) = wait_req {
+        let mut meta = doc.meta.clone();
+        meta.remove("claimed_by");
+        meta.remove("started");
+        meta.insert("status".into(), "waiting".into());
+        meta.insert("waiting_on".into(), w.waiting_on.clone());
+        let wake_ts = chrono::Utc::now() + chrono::Duration::minutes(w.wait_minutes);
+        meta.insert("wake_at".into(), wake_ts.format("%Y-%m-%dT%H:%M:%SZ").to_string());
+        if !w.wait_check.is_empty() {
+            meta.insert("wait_check".into(), w.wait_check.clone());
+        }
+        let next = format!("{}\n\n## Run {} on {host}\n{}\n", body.trim_end(), chrono_like_now(), result.trim());
+        write_doc(&tasks_dir(ctx, "waiting").join(format!("{id}.md")), &meta, &next)?;
+        std::fs::remove_file(&active).ok();
+        journal(ctx, host, &format!("⏳ {id} waiting ({}m): {}", w.wait_minutes, w.waiting_on));
+        crate::commit(ctx, &format!("[{host}] {id} waiting")).await?;
+        return Ok(Done { id, result });
     }
 
     let done = tasks_dir(ctx, "done").join(format!("{id}.md"));
@@ -461,7 +549,7 @@ pub async fn work_once(ctx: &Ctx, host: &str, agent: &dyn Agent) -> Result<Optio
         format!("{}\n{}", doc.meta.get("title").map(String::as_str).unwrap_or(&id), result.trim())
     };
     event_ref(ctx, host, "result", &clip(&text, RESULT_MAX), Some(&id)).await?;
-    Ok(Some(Done { id, result }))
+    Ok(Done { id, result })
 }
 
 /// Add a line to today's journal, the fleet's running record.

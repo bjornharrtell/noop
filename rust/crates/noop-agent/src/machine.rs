@@ -64,13 +64,45 @@ pub fn can_run(meta: &BTreeMap<String, String>, host: &str, caps: &[String]) -> 
         .all(|r| r.split('|').any(|alt| caps.iter().any(|c| c == alt.trim())))
 }
 
-/// `[host] max_parallel = 0`: this machine keeps answering, scheduling and judging but takes no tasks.
-pub fn worker_disabled(ctx: &Ctx) -> bool {
+/// `[host] max_parallel`: maximum concurrent tasks this machine runs (default `1`, `0` = coordinator-only).
+pub fn max_parallel(ctx: &Ctx) -> usize {
     std::fs::read_to_string(ctx.mirror().join("config.toml"))
         .ok()
         .and_then(|t| t.parse::<toml::Value>().ok())
         .and_then(|d| d.get("host")?.get("max_parallel")?.as_integer())
-        .is_some_and(|n| n <= 0)
+        .map(|n| n.clamp(0, 16) as usize)
+        .unwrap_or(1)
+}
+
+/// `[host] max_parallel = 0`: this machine keeps answering, scheduling and judging but takes no tasks.
+pub fn worker_disabled(ctx: &Ctx) -> bool {
+    max_parallel(ctx) == 0
+}
+
+static LIVE_STEPS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Record the current tool/step a running task is executing, shown on the machine & task views.
+pub fn set_step(task_id: &str, step: impl Into<String>) {
+    if task_id.is_empty() {
+        return;
+    }
+    let s: String = step.into().split_whitespace().collect::<Vec<_>>().join(" ").chars().take(100).collect();
+    if let Ok(mut map) = LIVE_STEPS.lock() {
+        map.insert(task_id.to_string(), s);
+    }
+}
+
+/// Clear a task's live step once its run ends.
+pub fn clear_step(task_id: &str) {
+    if let Ok(mut map) = LIVE_STEPS.lock() {
+        map.remove(task_id);
+    }
+}
+
+/// Current live step of a running task, if any.
+pub fn step_of(task_id: &str) -> Option<String> {
+    LIVE_STEPS.lock().ok()?.get(task_id).cloned()
 }
 
 /// The tasks this machine is running now.
@@ -83,8 +115,13 @@ pub fn running(ctx: &Ctx, host: &str) -> Vec<Value> {
         .filter(|d| d.meta.get("claimed_by").map(String::as_str) == Some(host))
         .map(|d| {
             let get = |k: &str| d.meta.get(k).cloned().unwrap_or_default();
+            let id = get("id");
             let agent = Some(get("agent")).filter(|a| !a.is_empty()).unwrap_or_else(|| "lead".into());
-            json!({ "id": get("id"), "title": get("title"), "agent": agent, "started": get("started") })
+            let mut row = json!({ "id": id, "title": get("title"), "agent": agent, "started": get("started") });
+            if let Some(step) = step_of(&id) {
+                row["step"] = json!(step);
+            }
+            row
         })
         .collect();
     out.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));

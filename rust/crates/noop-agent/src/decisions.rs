@@ -247,6 +247,82 @@ pub fn card_tasks(meta: &BTreeMap<String, String>) -> Vec<String> {
     list.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
 }
 
+/// If card `id` was previously withdrawn (in `decisions/closed/` with `status: withdrawn`), return its reason.
+pub fn withdrawn_reason(ctx: &Ctx, id: &str) -> Option<String> {
+    let path = dir(ctx, "closed").join(format!("{id}.md"));
+    let doc = read_doc(&path).ok()?;
+    if doc.meta.get("status").map(String::as_str) != Some("withdrawn") {
+        return None;
+    }
+    Some(
+        doc.meta
+            .get("withdrawn_reason")
+            .cloned()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "no longer needed".into()),
+    )
+}
+
+fn contains_phrase(hay: &str, phrase: &str) -> bool {
+    let bytes = hay.as_bytes();
+    let mut off = 0;
+    while let Some(i) = hay[off..].find(phrase) {
+        let start = off + i;
+        let end = start + phrase.len();
+        let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        off = start + 1;
+    }
+    false
+}
+
+/// Infer scoped gate override classes (`merge`, `release`, `publish`, `delete`, `push_main`) from an owner's
+/// affirmative answer to a decision card. Returns empty for rejections, waits, or non-owner answers.
+pub fn infer_gate_overrides(question: &str, options: &str, answer: &str) -> Vec<String> {
+    let chosen_raw = {
+        let letter = |s: &str| s.split([':', '：']).next().unwrap_or("").trim().to_ascii_uppercase();
+        let a_let = letter(answer);
+        options
+            .split(" | ")
+            .find(|o| !a_let.is_empty() && a_let.len() <= 2 && letter(o) == a_let)
+            .map(|o| o.split_once([':', '：']).map(|(_, t)| t.trim()).unwrap_or(o))
+            .unwrap_or(answer.trim())
+    };
+    let low = chosen_raw.to_ascii_lowercase();
+    let neg = [
+        "no", "not", "don't", "do not", "reject", "cancel", "drop", "skip", "wait", "hold", "leave", "keep open", "abort", "decline", "stop",
+    ];
+    if neg.iter().any(|n| contains_phrase(&low, n)) {
+        return Vec::new();
+    }
+    let generic_yes = ["yes", "approve", "approved", "go ahead", "proceed", "ok", "okay", "do it", "ship it", "confirm"];
+    let hay = if generic_yes.iter().any(|y| contains_phrase(&low, y)) {
+        format!("{low} {}", question.to_ascii_lowercase())
+    } else {
+        low
+    };
+    let mut out = Vec::new();
+    if contains_phrase(&hay, "merge") {
+        out.push("merge".into());
+    }
+    if contains_phrase(&hay, "release") || contains_phrase(&hay, "tag") {
+        out.push("release".into());
+    }
+    if contains_phrase(&hay, "publish") {
+        out.push("publish".into());
+    }
+    if contains_phrase(&hay, "delete") {
+        out.push("delete".into());
+    }
+    if contains_phrase(&hay, "push to main") || contains_phrase(&hay, "push main") || contains_phrase(&hay, "push to master") {
+        out.push("push_main".into());
+    }
+    out
+}
+
 /// Put a task blocked on card `id` back in the inbox with the card's answer. False when it is not blocked.
 pub fn resume(ctx: &Ctx, task: &str, id: &str, question: &str, answer: &str, by: &str) -> Result<bool, String> {
     let blocked = ctx.mirror().join(format!("tasks/blocked/{task}.md"));
@@ -258,9 +334,17 @@ pub fn resume(ctx: &Ctx, task: &str, id: &str, question: &str, answer: &str, by:
     tmeta.remove("blocked_on");
     tmeta.remove("decision");
     tmeta.remove("status");
+    tmeta.remove("gate_override");
     tmeta.insert("resumes".into(), id.to_string());
     let options = read_doc(&dir(ctx, "closed").join(format!("{id}.md"))).ok().and_then(|c| c.meta.get("options").cloned());
     let chosen = chosen_options(options.as_deref().unwrap_or(""), answer);
+    // only an explicit owner answer unlocks a scoped gate for the next run (never system/precedent)
+    if by.starts_with("owner") {
+        let overrides = infer_gate_overrides(question, options.as_deref().unwrap_or(""), answer);
+        if !overrides.is_empty() {
+            tmeta.insert("gate_override".into(), overrides.join(","));
+        }
+    }
     let tbody = format!("{}\n\n## Decision {id} ({by})\nQ: {question}\nA: **{answer}**\n{chosen}Continue the task accordingly.\n", tdoc.body.trim_end());
     write_doc(&ctx.mirror().join(format!("tasks/inbox/{task}.md")), &tmeta, &tbody)?;
     std::fs::remove_file(&blocked).map_err(|e| format!("{}: {e}", blocked.display()))?;
@@ -520,6 +604,10 @@ mod chosen_tests {
         assert_eq!(closed.meta.get("status").map(String::as_str), Some("withdrawn"));
         assert_eq!(closed.meta.get("answered_by").map(String::as_str), Some("system"));
         assert!(!closed.meta.contains_key("answer"));
+        assert_eq!(super::withdrawn_reason(&ctx, "D-0001").as_deref(), Some("PR #5 was already merged"));
+        assert_eq!(super::infer_gate_overrides("Merge PR #5?", "A: yes, merge now | B: wait", "A"), vec!["merge"]);
+        assert!(super::infer_gate_overrides("Merge PR #5?", "A: yes, merge now | B: wait", "B").is_empty());
+        assert_eq!(super::infer_gate_overrides("Release v1.0?", "A: approve | B: reject", "A"), vec!["release"]);
         let inbox = crate::work::read_doc(&ctx.mirror().join("tasks/inbox/T-0001.md")).unwrap();
         assert!(!inbox.meta.contains_key("gate_override"));
         assert!(inbox.body.contains("PR #5 was already merged"));
